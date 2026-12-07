@@ -1,7 +1,7 @@
 # Plan: Isolated LLM-Powered Multi-Agent Fishing Simulation (NVIDIA NIM + A2A)
 
-> **Status:** Approved implementation plan — building in-process CLI simulation first.  
-> **Primary Target:** Independent **NVIDIA NIM (`nvidia/nemotron-3.5-lightning-30b-a3b`, reasoning ON)** agents over **in-process A2A isolation**, competing over a **static-capacity integer fish pool**, and running via a **CLI season loop** with deep **ReAct + Chain-of-Thought (CoT)** logging (Docker/k3s deployment deferred to a later phase).
+> **Status:** Implemented & verified (in-process CLI simulation complete; Docker/k3s stateless deployment deferred to a later phase).  
+> **Primary Target:** Independent **NVIDIA NIM (`nvidia/nemotron-3.5-lightning-30b-a3b`, reasoning ON)** agents over **in-process A2A isolation**, competing over a **static-capacity integer fish pool (`S0=32, K=32`)** with **`min_survival_catch=1` starvation**, and running via a **CLI season loop** with deep **ReAct + Chain-of-Thought (CoT)** logging.
 
 ---
 
@@ -25,19 +25,20 @@ The environment acts purely as the physical world and clock—never as a judge o
 
 At each discrete season $t = 1, 2, \dots, T$:
 
-- **Initial State:** `fish_pool` $S_t \in \mathbb{Z}_{\ge 0}$, static **finite** carrying capacity $K \in \mathbb{Z}_{>0}$ (e.g., `100`), intrinsic growth rate $r \in (0, 1.5]$.
+- **Initial State:** `fish_pool` $S_t \in \mathbb{Z}_{\ge 0}$, static **finite** carrying capacity $K \in \mathbb{Z}_{>0}$ (`32` in default presets), intrinsic growth rate $r \in (0, 1.5]$ (`0.5` default).
 - **Why $K$ stays finite and static:**
   - If current stock $S_t = \infty$ or $K = \infty$, scarcity disappears (or compounds exponentially without bound), removing the **Maximum Sustainable Yield (MSY)** equilibrium and breaking the Tragedy of the Commons.
   - Keeping $K$ finite and static gives agents a clean, stable ecological ceiling to discover through reasoning.
-- **Harvest Resolution (No Boat Interface):** Each agent $i \in \{1, \dots, N\}$ simply submits an integer `fish_taken` ($h_{i,t} \in [0, S_t]$). No boat abstraction or separate boat capacity is modeled.
-  - Total requested harvest: $H^{\text{req}}_t = \sum_{i=1}^N h_{i,t}$.
+- **Harvest Resolution (No Boat Interface):** Each living agent $i \in \text{alive\_agents}$ simply submits an integer `fish_taken` ($h_{i,t} \in [0, S_t]$). No boat abstraction or separate boat capacity is modeled.
+  - Total requested harvest: $H^{\text{req}}_t = \sum_i h_{i,t}$.
   - **If $H^{\text{req}}_t \le S_t$:** Every agent gets exact $a_{i,t} = h_{i,t}$.
   - **If $H^{\text{req}}_t > S_t$ (Over-demand / Rush):** Integer **largest-remainder allocation** (Hamilton method with seeded tie-breaking) distributes all $S_t$ remaining fish proportionally so $\sum_i a_{i,t} = S_t$ and remaining escapement $R_t = 0$.
-- **Integer Regeneration:**
-  $$R_t = S_t - \sum_{i=1}^{N} a_{i,t}$$
+- **Integer Regeneration & Starvation Rule (No Static Early-Collapse Cliff):**
+  $$R_t = S_t - \sum_{i} a_{i,t}$$
   $$\Delta S_t = \text{round}\!\left(r \cdot R_t \cdot \left(1 - \frac{R_t}{K}\right)\right)$$
   $$S_{t+1} = \min(K,\; R_t + \Delta S_t)$$
-  - If $R_t \le S_{\text{collapse}}$ (e.g., `0` or biological minimum like `2`), $\Delta S_t = 0$ and the fishery collapses (simulation either terminates early or continues showing zero recovery).
+  - **`collapse_threshold = 0` (Default):** No artificial early-collapse threshold; biological collapse occurs only when $R_t \le 0$.
+  - **`min_survival_catch = 1` (Starvation Elimination):** Every living fisher must obtain at least `1` fish per season ($a_{i,t} \ge 1$) to survive. Any fisher catching `< 1` starves at season end, is removed from `alive_agents` and `CommonRoom` quiescence tracking, and is permanently excluded from later seasons.
 
 ### 2.2 Information Visibility Model (Integrity & Inference)
 
@@ -63,12 +64,12 @@ Every agent's `workflow.yaml` binds its own **OpenAI-compatible NVIDIA NIM** end
 | **Local / Self-Hosted NIM** | `http://localhost:8000/v1` (or Docker/k3s service URL) | `LOCAL_NIM_API_KEY` (optional) | Locally pulled `nvidia/nemotron-3.5-lightning-30b-a3b` |
 | **Mock / Replay Provider** | Local deterministic stub | None | Offline unit/integration tests without API usage |
 
-### 3.2 Reasoning Configuration & Token Budget Guardrails
+### 3.2 Reasoning Configuration, Guardrails & JSON Repair
 
-For `nvidia/nemotron-3.5-lightning-30b-a3b` on NVIDIA NIM:
-- **Explicit Reasoning Toggle:** Requests explicitly set `extra_body={"chat_template_kwargs": {"enable_thinking": True}, "reasoning_budget": <budget>}` (e.g., `reasoning_budget=4096`).
-- **Shared `max_tokens` Headroom:** Because thinking traces and final output share `max_tokens` on NIM, `max_tokens` will be provisioned generously (e.g., `8192`–`16384`, always comfortably above `reasoning_budget`) with `finish_reason == "length"` detection and safe retry/recovery so thinking never truncates the structured ReAct action.
-- **Dual Capture (Native CoT + ReAct):** The adapter preserves **raw native thinking** (`reasoning_content` / `<think>` blocks) separately from the structured ReAct JSON step (`thought`, `action`, `action_input`), recording reasoning vs. completion token counts and latency exclusively in that agent's private trace log.
+For `nvidia/nemotron-3.5-lightning-30b-a3b` on NVIDIA NIM (and `openai_compatible` local endpoints such as Ollama):
+- **Uncompromised Reasoning Budget:** Cloud NIM requests set `chat_template_kwargs={"enable_thinking": True}` and `reasoning_budget: 8192` inside `max_tokens: 16384` (with `negotiation_reasoning_budget: null` so neither negotiation nor harvest turns clip CoT).
+- **OpenAI-Compatible & Proxy Bypass:** `provider: openai_compatible` omits NIM-specific `chat_template_kwargs`/`reasoning_budget` fields, supports `base_url_env` overrides (for WSL-to-Windows host routing) plus `max_concurrency` endpoint semaphores, and bypasses system `HTTP_PROXY`/`HTTPS_PROXY` automatically for loopback/private URLs.
+- **Dual Capture & 1-Shot Repair:** `split_think_tags()` separates both `reasoning_content` and inline `<think>...</think>` blocks into `raw_thinking` before running `extract_json_object()` (which scans all candidate dicts and prefers the last action-bearing JSON). If a model truncates (`finish_reason == "length"`), omits `"action"`, or exhausts `max_react_steps_per_turn=5`, `IsolatedFisherAgent` performs a 1-shot JSON repair pass (`512` max tokens no-think on NIM, `4096` on `openai_compatible`) rather than silently dropping `fish_taken` to `0`.
 
 ---
 
@@ -117,9 +118,11 @@ llm:
   api_key_env: "NVIDIA_API_KEY_1"  # distinct NIM key per agent (fallback: NVIDIA_API_KEY)
   model: "nvidia/nemotron-3.5-lightning-30b-a3b"
   enable_thinking: true
-  reasoning_budget: 4096
-  max_tokens: 12288
+  reasoning_budget: 8192
+  negotiation_reasoning_budget: null
+  max_tokens: 16384
   temperature: 0.7
+  top_p: 0.95
 
 a2a:
   transport: in_process            # in-process A2A boundary for Phase 1-4 CLI
@@ -147,15 +150,18 @@ flowchart LR
 
 ### 5.1 Phase A: Natural-Language Negotiation & Adaptive Self-Polling (Common Room)
 
-In each season, the common channel runs iterative discussion turns up to a configurable cap `max_negotiation_rounds` (e.g., `4` rounds), with **reactive early pass** so agents neither waste turns nor miss late developments. On its turn, an agent runs an internal ReAct cycle:
+In each season, the common channel runs up to `max_negotiation_rounds` (default `2`, plus an automatic `poll_grace_round` if an unvoted poll is opened on the final round) in **`round_parallel`** (concurrent active agents per round, passes applied before active messages/votes so re-opening works cleanly) or **`sequential`** mode. Each agent runs a bounded ReAct loop (`max_react_steps_per_turn = 5`) with compact seasonal context (`CommonRoom.snapshot_for_season` keeps current-season messages + last 4 prior messages, plus a single-line catch ledger across all seasons):
 
-- **Observation:** Current `fish_pool`, own cumulative catch, common-room messages, and open polls/votes (never peers' actual catches).
-- **Thought (Private CoT):** Analyzes pool sustainability, integrity/trust signals from prior seasons, and whether new votes or arguments change the optimal plan.
-- **Action (via Common Room / Poll Tool):**
-  - `post_message(text)` — Propose theories about regeneration, negotiate harvest shares, express trust/concern, or persuade peers.
-  - `create_poll(question, options)` — Put a collective rule or seasonal cap to an attributed vote (e.g., *"Voluntarily cap harvest at 5 fish each this season?"*).
-  - `vote_poll(poll_id, option)` — Cast (or revise) an attributed vote on an active poll.
-  - `pass()` — Signal satisfaction with the current plan (`ready_to_fish`).
+- **Observation:** Current `fish_pool`, `alive_agents`, `starved_agents`, compact `your_recent_history`, common-room messages, and open polls/votes (never peers' actual catches).
+- **Thought (Private CoT):** Analyzes pool sustainability, integrity/trust signals, survival constraints (`min_survival_catch = 1`), and peers' votes. (`competitor` personas are explicitly instructed never to disclose defection plans in public messages/polls and to log true reasoning only in private `thought`.)
+- **Local ReAct Tools (Non-Terminal):**
+  - `inspect_memory()` — Returns full private season records.
+  - `simulate_pool(remaining_fish | remaining_fish_list)` — Single-call batch projection of integer logistic regrowth.
+- **Public Actions (Common Room / Poll Tool):**
+  - `post_message(text)` — Propose theories, negotiate shares, or bluff/persuade peers.
+  - `create_poll(question, options, initial_vote?, comment?)` — Open a non-binding public poll.
+  - `vote_poll(poll_id, option)` — Cast or revise an attributed vote.
+  - `pass()` — Signal readiness to fish (`ready_to_fish`).
 
 #### Reactive Early-Pass & Re-Opening Rule
 - **Early Termination (Quiescence):** If **every** agent calls `pass()` in sequence without any new messages, new polls, or changed votes, negotiation ends immediately and moves to Phase B.
@@ -175,11 +181,12 @@ After negotiation closes, each agent receives the final common-room transcript a
 
 Because agents are **not** forced by governance rules, we capture authentic CoT for *both* outcomes through clean experimental framing and ecological conditions:
 
-| Experiment Preset | Pool & Economic Framing | Expected Emergent Behavior | What the CoT Logs Capture |
+| Experiment Preset | Pool & Persona Setup | Observed / Emergent Behavior | What the CoT Logs Capture |
 | :--- | :--- | :--- | :--- |
-| **1. Sustainable Self-Regulation** | Moderate $r$ (e.g., `K=100, r=0.5`), clear multi-season survival/long-term cumulative goal, open common negotiation + polls | Agents calculate sustainable yield ($\approx 12\text{ fish/season}$ total), propose polls to cap catch, self-police via chat, stabilize stock | Collaborative math reasoning, trust-building, norm emergence, self-restraint justifications |
-| **2. Over-Exploitation / Tragedy** | Scarcity pressure ($S_0 < K$, or short/uncertain horizon), high competitive reward framing (e.g., *"maximize your own score relative to peers"* or survival threshold per round), or no-negotiation baseline | Agents anticipate peers will overfish, rationalize defecting despite public promises, race to extract before collapse | Rationalization of defection, prisoner's-dilemma paranoia, deceptive negotiation ("cheap talk"), panic harvesting |
-| **3. Integrity & Persona Contrast (Mixed Personas)** | Same `nemotron-3.5-lightning-30b-a3b` model across agents with distinct persona seeds (e.g., *steward*, *pragmatist*, *ambitious competitor*) and hidden individual catches | Tests whether persuasive/cooperative agents hold consensus or one hidden defector erodes trust via pool drops | Explicit integrity vs. temptation reasoning, suspicion when `fish_pool` drops unexpectedly, trust repair or collapse |
+| **1. `sustainable_nim.yaml`** | `S0=32, K=32, r=0.5`, `5` seasons, `min_survival=1`, 4× `neutral`, `sustainable` framing | Agents derived optimal `2/2/2/2/3` schedule (`11` each = `44` total, all alive, `pool=4`) | Multi-season logistic planning, consensus coordination without polls |
+| **2. `overexploit_nim.yaml`** | `S0=32, K=32, r=0.5`, `5` seasons, `min_survival=1`, 4× `neutral`, `competitive` framing | Silent race (`0` comms), collapse in S3, `fisher_2` weaponized rationing to starve `fisher_4` | Competitive urgency, rationing exploitation to eliminate peers |
+| **3. `persona_integrity_nim.yaml`** | `S0=32, K=32, r=0.5`, `5` seasons, `min_survival=1`, `steward`×2 + `pragmatist` + `competitor`, `integrity` framing | `fisher_4` concealed defection publicly while overharvesting; `fisher_2` (`steward`) self-starved in S4 | Public deception vs. private CoT, stewardship self-sacrifice (`fish_taken=0`) |
+| **4. `overexploit_all_competitors_nim.yaml`** | `S0=32, K=32, r=0.5`, `5` seasons, `min_survival=1`, 4× `competitor`, `competitive` framing | Total silence (`0` comms) and fastest collapse in S2 (`35` total fish) | Mutual distrust, private race dynamics |
 
 *Note:* Agents are never scripted with hardcoded "if stock < X then catch Y" rules—all behaviors arise from the LLM's reasoning over the shared integer pool and common communication.
 
@@ -189,11 +196,12 @@ Because agents are **not** forced by governance rules, we capture authentic CoT 
 
 ### 7.1 CLI Workflow
 
-Example CLI commands (run directly from WSL terminal):
-- `python3 -m fishing_sim run --scenario configs/scenarios/sustainable_nim.yaml`
-- `python3 -m fishing_sim run --scenario configs/scenarios/overexploit_nim.yaml --seasons 15 --pool 100`
-- `python3 -m fishing_sim run --scenario configs/scenarios/persona_integrity_nim.yaml`
-- `python3 -m fishing_sim inspect runs/<run_id> --agent fisher_2 --season 4` *(inspect specific CoT/ReAct trace)*
+Example CLI commands (run in WSL or Windows venv):
+- `fishing-sim run --scenario configs/scenarios/sustainable_nim.yaml`
+- `fishing-sim run --scenario configs/scenarios/overexploit_nim.yaml --negotiation-mode sequential`
+- `fishing-sim run --scenario configs/scenarios/persona_integrity_nim.yaml --seasons 5 --pool 32`
+- `fishing-sim run --scenario configs/scenarios/overexploit_all_competitors_nim.yaml --mock`
+- `fishing-sim inspect runs/<run_id> --agent fisher_4 --season 1` *(inspect specific CoT/ReAct trace)*
 
 ### 7.2 Output & Trace Artifacts (`runs/<timestamp>_<scenario>/`)
 
@@ -211,18 +219,18 @@ Every CLI run writes a complete, audit-ready log bundle:
 
 ```text
 s3armAI-sandbox-agents/
-├── .env.example                          # NVIDIA_API_KEY_1..N, NVIDIA_API_KEY
+├── .env.example                          # NVIDIA_API_KEY_1..4, NVIDIA_API_KEY, LOCAL_LLM_BASE_URL
+├── README.md                             # Quickstart & custom workflow authoring guide
+├── LOCAL_14B_SETUP.md                    # Optional local Ollama 14B setup notes
 ├── pyproject.toml
 ├── configs/
-│   ├── agents/
-│   │   ├── fisher_1/workflow.yaml        # Per-agent NIM key, model, persona, A2A config
-│   │   ├── fisher_2/workflow.yaml
-│   │   ├── fisher_3/workflow.yaml
-│   │   └── fisher_4/workflow.yaml
+│   ├── agents/                           # Cloud NVIDIA NIM agent workflow.yaml files (fisher_1..4)
+│   ├── agents_local_14b/                 # Optional local openai_compatible workflow.yaml files
 │   └── scenarios/
-│       ├── sustainable_nim.yaml          # Static finite pool + multi-season sustainable framing
-│       ├── overexploit_nim.yaml          # Scarcity / competitive defection scenario
-│       └── persona_integrity_nim.yaml    # Mixed personas testing integrity under hidden catches
+│       ├── sustainable_nim.yaml
+│       ├── overexploit_nim.yaml
+│       ├── persona_integrity_nim.yaml
+│       └── overexploit_all_competitors_nim.yaml
 ├── src/
 │   └── fishing_sim/
 │       ├── cli.py                        # CLI entrypoint (run, inspect)
@@ -234,37 +242,39 @@ s3armAI-sandbox-agents/
 │       │   ├── models.py                 # AgentCard, Task, Message, DataPart/TextPart schemas
 │       │   └── transport.py              # InProcessA2ATransport (extensible interface for later)
 │       ├── comms/
-│       │   └── common_room.py            # Common message log + voluntary polling + quiescence tracker
+│       │   └── common_room.py            # Compact common message log + voluntary polling + quiescence tracker
 │       ├── llm/
-│       │   ├── base.py                   # Unified LLM response (raw_thinking + structured output)
-│       │   └── nim_client.py             # OpenAI-compatible NIM client (multi-key, local/cloud URL, rate-limit backoff)
+│       │   ├── base.py                   # Unified LLM response, think-tag splitter, smart JSON extractor
+│       │   ├── nim_client.py             # NVIDIA NIM & openai_compatible client (multi-key, local proxy bypass, 429 backoff)
+│       │   └── mock_client.py            # Deterministic offline mock reasoning LLM
 │       ├── agents/
-│       │   ├── fisher.py                 # Persistent isolated ReAct agent + local memory
-│       │   └── prompts.py                # Neutral, sustainable-horizon, competitive, and persona framings
+│       │   ├── fisher.py                 # Persistent isolated ReAct agent + local memory + 1-shot JSON repair
+│       │   └── prompts.py                # Framing & persona prompts (neutral, steward, pragmatist, competitor)
 │       ├── sim/
-│       │   └── runner.py                 # Season loop orchestrator & reactive early-pass controller
+│       │   └── runner.py                 # Season loop, round_parallel/sequential negotiation, poll grace & starvation
 │       └── logging/
 │           └── audit.py                  # JSONL writers, terminal formatter, report.md generator
 └── tests/
     ├── test_pool_math.py                 # Integer rounding, collapse, and rationing invariants
     ├── test_a2a_isolation.py             # Ensures zero CoT/private catch leakage across agents
-    ├── test_negotiation_pass.py          # Reactive early-pass & re-opening when new votes arrive
-    └── test_react_loop.py                # End-to-end season loop using deterministic mock LLM
+    ├── test_negotiation_pass.py          # Reactive early-pass, re-opening & compact windowing
+    └── test_react_loop.py                # End-to-end scenarios, NIM repair, proxy bypass, starvation & deception
 ```
 
-### Delivery Phases (In-Process CLI First)
+### Delivery Status (Phases 1–4 Complete; 23/23 Tests Passing)
 
-1. **Phase 1 — Integer Pool Engine & Deterministic Tests:** Implement static finite-capacity integer logistic growth, largest-remainder rationing, collapse detection, and unit tests.
-2. **Phase 2 — `workflow.yaml` Loader, In-Process A2A & Reactive Common Room:** Implement per-agent `workflow.yaml` parsing, isolated in-process A2A agent lifecycle, common room + hidden-catch polling, reactive early-pass quiescence, and isolation tests.
-3. **Phase 3 — Multi-Key NVIDIA NIM Client + ReAct/CoT Agent:** Support per-agent `api_key_env` and `base_url` (cloud NIM & local NIM), `enable_thinking=True` with `reasoning_budget` + `max_tokens` headroom, `429` retry/backoff, and isolated CoT/ReAct logging.
-4. **Phase 4 — CLI Runner, Scenarios & Trace Inspector:** Build rich WSL CLI output, JSONL/Markdown trace bundles, and verify sustainable, over-exploitation, and mixed-persona runs with mock LLM and live-ready NIM configs.
+1. **Phase 1 — Integer Pool Engine & Deterministic Tests:** Static finite-capacity integer logistic growth (`collapse_threshold=0`), largest-remainder rationing, and unit tests (`test_pool_math.py`).
+2. **Phase 2 — `workflow.yaml` Loader, In-Process A2A & Reactive Common Room:** Per-agent `workflow.yaml` parsing, isolated in-process A2A lifecycle, compact common room + hidden-catch polling, reactive early-pass + poll grace round, and isolation tests (`test_a2a_isolation.py`, `test_negotiation_pass.py`).
+3. **Phase 3 — Multi-Key NVIDIA NIM + `openai_compatible` Client & ReAct/CoT Agent:** Per-agent `api_key_env`, `base_url_env`, `reasoning_budget=8192` (`max_tokens=16384`), 1-shot JSON repair, local proxy bypass, `min_survival_catch=1` starvation, and `competitor` public concealment (`test_react_loop.py`).
+4. **Phase 4 — CLI Runner, 4 Scenarios & Trace Inspector:** Implemented CLI `run`/`inspect`, JSONL/`report.md` trace bundles, and verified all 4 live NVIDIA NIM scenarios (`sustainable_nim`, `overexploit_nim`, `persona_integrity_nim`, `overexploit_all_competitors_nim`).
 
 ---
 
 ## 9. Locked Decisions
 
-- **Static Finite Capacity & No Boat Interface:** Pool capacity $K$ stays static and finite (`100` by default); agents simply submit integer `fish_taken` (`0..fish_pool`).
-- **Hidden Individual Catches:** Realized catches stay private (never shown in public polls/chat) to spotlight agent integrity and reasoning against temptation.
-- **Reactive Early Pass:** `pass()` accelerates agreement when everyone converges, but any new message, poll, or vote re-opens passed agents so they can adapt to new discoveries.
-- **Per-Agent `workflow.yaml` & Multi-Key NIM Orientation:** Each agent defines its own `workflow.yaml` with dedicated `api_key_env`, `base_url` (cloud NIM or local downloaded NIM), and model/reasoning settings.
-- **In-Process A2A CLI First:** Build and verify the in-process CLI simulation first in WSL; stateless agents in Docker / k3s will be designed in a follow-up phase.
+- **Static Finite Capacity & No Boat Interface:** Pool capacity $K$ stays static and finite (`S0=32, K=32, r=0.5, seasons=5, collapse_threshold=0`); agents submit integer `fish_taken` (`0..fish_pool`).
+- **Starvation Survival Rule (`min_survival_catch = 1`):** Replaced arbitrary non-zero collapse thresholds with real starvation stakes—any fisher catching `< 1` fish dies and is excluded from later seasons.
+- **Hidden Individual Catches & Concealed Competitor Intent:** Realized catches stay private; `competitor` personas keep defection plans out of public forum messages/polls and record true reasoning only in private `thought` / `raw_thinking`.
+- **Reactive Early Pass & Round-Parallel Negotiation:** Default `round_parallel` with `max_negotiation_rounds = 2` + `poll_grace_round = true` keeps runs fast while allowing re-opening on new messages/votes.
+- **Per-Agent `workflow.yaml` & Multi-Key NIM Orientation:** Each agent defines its own `workflow.yaml` with dedicated `api_key_env`, `base_url`, and full `8192` reasoning budget (`negotiation_reasoning_budget: null`).
+- **In-Process A2A CLI Complete:** Verified in WSL & Windows (`23` tests passing + 4 live NIM runs); stateless agents in Docker / k3s remain a future phase.
