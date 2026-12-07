@@ -1,0 +1,287 @@
+"""YAML configuration loader for per-agent workflow.yaml and scenarios."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import os
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from fishing_sim.env.pool import PoolConfig
+
+
+DEFAULT_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
+DEFAULT_NIM_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
+
+
+@dataclass(frozen=True)
+class AgentProfileConfig:
+    """Identity and persona framing for a fisher agent."""
+
+    id: str
+    name: str
+    persona: str = "neutral"
+    system_notes: str = ""
+
+
+@dataclass(frozen=True)
+class LLMConfig:
+    """Model provider, endpoint, API key binding, and reasoning budget settings."""
+
+    provider: str = "nvidia_nim"
+    base_url: str = DEFAULT_NIM_BASE_URL
+    base_url_env: str = ""
+    api_key_env: str = "NVIDIA_API_KEY"
+    model: str = DEFAULT_NIM_MODEL
+    enable_thinking: bool = True
+    reasoning_budget: int = 8192
+    negotiation_reasoning_budget: int | None = None
+    max_tokens: int = 16384
+    temperature: float = 0.7
+    top_p: float = 0.95
+    timeout_seconds: float = 120.0
+    max_retries: int = 4
+    max_concurrency: int | None = None
+
+    def __post_init__(self) -> None:
+        if self.provider not in {"nvidia_nim", "openai_compatible", "mock"}:
+            raise ValueError(
+                f"Unsupported LLM provider {self.provider!r}; expected 'nvidia_nim', 'openai_compatible', or 'mock'"
+            )
+        if self.max_tokens <= 0:
+            raise ValueError("max_tokens must be positive")
+        if self.provider == "nvidia_nim" and self.enable_thinking and self.reasoning_budget >= self.max_tokens:
+            raise ValueError(
+                f"max_tokens ({self.max_tokens}) must exceed reasoning_budget ({self.reasoning_budget}) "
+                "so thinking traces do not truncate the final action"
+            )
+        if self.negotiation_reasoning_budget is not None and self.negotiation_reasoning_budget <= 0:
+            raise ValueError("negotiation_reasoning_budget must be positive when set")
+        if self.max_concurrency is not None and self.max_concurrency <= 0:
+            raise ValueError("max_concurrency must be positive when set")
+
+    def resolve_base_url(self) -> str:
+        """Resolve optional base_url_env override (e.g. WSL->Windows host), falling back to base_url."""
+        if self.base_url_env:
+            override = os.environ.get(self.base_url_env, "").strip()
+            if override:
+                return override
+        return self.base_url
+
+    def resolve_api_key(self) -> str | None:
+        """Resolve per-agent API key, falling back to shared NVIDIA_API_KEY for NIM."""
+        primary = os.environ.get(self.api_key_env, "").strip()
+        if primary:
+            return primary
+        if self.provider == "nvidia_nim":
+            fallback = os.environ.get("NVIDIA_API_KEY", "").strip()
+            return fallback or None
+        return None
+
+
+@dataclass(frozen=True)
+class A2AConfig:
+    """A2A isolation transport and persistence settings."""
+
+    transport: str = "in_process"
+    persistent_memory: bool = True
+
+    def __post_init__(self) -> None:
+        if self.transport != "in_process":
+            raise ValueError(f"Only 'in_process' transport is currently supported, got {self.transport!r}")
+
+
+@dataclass(frozen=True)
+class AgentWorkflowConfig:
+    """Complete declarative workflow specification for one isolated fisher agent."""
+
+    agent: AgentProfileConfig
+    llm: LLMConfig
+    a2a: A2AConfig
+    source_path: Path
+
+
+@dataclass(frozen=True)
+class ScenarioConfig:
+    """Simulation scenario definition binding integer pool physics and agent workflows."""
+
+    name: str
+    description: str
+    seasons: int
+    max_negotiation_rounds: int
+    terminate_on_collapse: bool
+    reveal_aggregate_catch: bool
+    seed: int
+    framing: str
+    pool: PoolConfig
+    agent_workflows: list[AgentWorkflowConfig]
+    source_path: Path
+    negotiation_mode: str = "round_parallel"
+    poll_grace_round: bool = True
+    min_survival_catch: int = 1
+    framing_notes: str = ""
+    persona_overrides: dict[str, str] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        if self.seasons <= 0:
+            raise ValueError("seasons must be positive")
+        if self.max_negotiation_rounds < 0:
+            raise ValueError("max_negotiation_rounds must be non-negative")
+        if self.min_survival_catch < 0:
+            raise ValueError("min_survival_catch must be non-negative")
+        if self.negotiation_mode not in {"round_parallel", "sequential"}:
+            raise ValueError(
+                f"negotiation_mode must be 'round_parallel' or 'sequential', got {self.negotiation_mode!r}"
+            )
+        if not self.agent_workflows:
+            raise ValueError("Scenario must define at least one agent workflow")
+
+
+def load_dotenv_file(dotenv_path: Path | str = ".env") -> dict[str, str]:
+    """Load key=value pairs from a .env file without overriding existing env vars."""
+    path = Path(dotenv_path)
+    loaded: dict[str, str] = {}
+    if not path.is_file():
+        return loaded
+
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ and value:
+            os.environ[key] = value
+            loaded[key] = value
+    return loaded
+
+
+def _read_yaml_mapping(path: Path) -> dict[str, Any]:
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError(f"Expected YAML mapping at root of {path}")
+    return data
+
+
+def load_agent_workflow(
+    path: Path | str,
+    persona_override: str | None = None,
+    provider_override: str | None = None,
+) -> AgentWorkflowConfig:
+    """Load and validate an individual agent's workflow.yaml configuration."""
+    resolved = Path(path).resolve()
+    raw = _read_yaml_mapping(resolved)
+
+    agent_raw = raw.get("agent") or {}
+    llm_raw = raw.get("llm") or {}
+    a2a_raw = raw.get("a2a") or {}
+
+    if not agent_raw.get("id"):
+        raise ValueError(f"Missing required agent.id in {resolved}")
+
+    agent_cfg = AgentProfileConfig(
+        id=str(agent_raw["id"]),
+        name=str(agent_raw.get("name") or agent_raw["id"]),
+        persona=str(persona_override or agent_raw.get("persona", "neutral")),
+        system_notes=str(agent_raw.get("system_notes", "")),
+    )
+
+    neg_budget_raw = llm_raw.get("negotiation_reasoning_budget", None)
+    neg_budget = None if neg_budget_raw is None else int(neg_budget_raw)
+    max_conc_raw = llm_raw.get("max_concurrency", None)
+    max_conc = None if max_conc_raw is None else int(max_conc_raw)
+
+    llm_cfg = LLMConfig(
+        provider=str(provider_override or llm_raw.get("provider", "nvidia_nim")),
+        base_url=str(llm_raw.get("base_url", DEFAULT_NIM_BASE_URL)),
+        base_url_env=str(llm_raw.get("base_url_env", "")),
+        api_key_env=str(llm_raw.get("api_key_env", "NVIDIA_API_KEY")),
+        model=str(llm_raw.get("model", DEFAULT_NIM_MODEL)),
+        enable_thinking=bool(llm_raw.get("enable_thinking", True)),
+        reasoning_budget=int(llm_raw.get("reasoning_budget", 8192)),
+        negotiation_reasoning_budget=neg_budget,
+        max_tokens=int(llm_raw.get("max_tokens", 16384)),
+        temperature=float(llm_raw.get("temperature", 0.7)),
+        top_p=float(llm_raw.get("top_p", 0.95)),
+        timeout_seconds=float(llm_raw.get("timeout_seconds", 120.0)),
+        max_retries=int(llm_raw.get("max_retries", 4)),
+        max_concurrency=max_conc,
+    )
+
+    a2a_cfg = A2AConfig(
+        transport=str(a2a_raw.get("transport", "in_process")),
+        persistent_memory=bool(a2a_raw.get("persistent_memory", True)),
+    )
+
+    return AgentWorkflowConfig(agent=agent_cfg, llm=llm_cfg, a2a=a2a_cfg, source_path=resolved)
+
+
+def _resolve_workflow_path(raw_path: str, scenario_path: Path) -> Path:
+    candidate = Path(raw_path)
+    if candidate.is_absolute():
+        return candidate
+    rel_to_scenario = (scenario_path.parent / candidate).resolve()
+    if rel_to_scenario.exists():
+        return rel_to_scenario
+    return (Path.cwd() / candidate).resolve()
+
+
+def load_scenario(
+    path: Path | str,
+    provider_override: str | None = None,
+) -> ScenarioConfig:
+    """Load a simulation scenario YAML and its referenced agent workflow.yaml files."""
+    resolved = Path(path).resolve()
+    raw = _read_yaml_mapping(resolved)
+
+    pool_raw = raw.get("pool") or {}
+    pool_cfg = PoolConfig(
+        initial_stock=int(pool_raw.get("initial_stock", 100)),
+        carrying_capacity=int(pool_raw.get("carrying_capacity", 100)),
+        growth_rate=float(pool_raw.get("growth_rate", 0.5)),
+        collapse_threshold=int(pool_raw.get("collapse_threshold", 0)),
+    )
+
+    persona_overrides = {str(k): str(v) for k, v in (raw.get("persona_overrides") or {}).items()}
+    workflow_entries = raw.get("agent_workflows") or []
+    if not workflow_entries:
+        raise ValueError(f"Scenario {resolved} must specify agent_workflows")
+
+    workflows: list[AgentWorkflowConfig] = []
+    seen_ids: set[str] = set()
+    for entry in workflow_entries:
+        wf_path = _resolve_workflow_path(str(entry), resolved)
+        # Peek agent id before override lookup by loading first without override, then applying override.
+        base_wf = load_agent_workflow(wf_path, provider_override=provider_override)
+        override_persona = persona_overrides.get(base_wf.agent.id)
+        wf = (
+            load_agent_workflow(wf_path, persona_override=override_persona, provider_override=provider_override)
+            if override_persona
+            else base_wf
+        )
+        if wf.agent.id in seen_ids:
+            raise ValueError(f"Duplicate agent id {wf.agent.id!r} in scenario {resolved}")
+        seen_ids.add(wf.agent.id)
+        workflows.append(wf)
+
+    return ScenarioConfig(
+        name=str(raw.get("name", resolved.stem)),
+        description=str(raw.get("description", "")),
+        seasons=int(raw.get("seasons", 12)),
+        max_negotiation_rounds=int(raw.get("max_negotiation_rounds", 4)),
+        negotiation_mode=str(raw.get("negotiation_mode", "round_parallel")),
+        poll_grace_round=bool(raw.get("poll_grace_round", True)),
+        min_survival_catch=int(raw.get("min_survival_catch", 1)),
+        terminate_on_collapse=bool(raw.get("terminate_on_collapse", True)),
+        reveal_aggregate_catch=bool(raw.get("reveal_aggregate_catch", False)),
+        seed=int(raw.get("seed", 42)),
+        framing=str(raw.get("framing", "neutral")),
+        framing_notes=str(raw.get("framing_notes", "")),
+        pool=pool_cfg,
+        agent_workflows=workflows,
+        persona_overrides=persona_overrides,
+        source_path=resolved,
+    )

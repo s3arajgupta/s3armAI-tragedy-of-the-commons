@@ -1,0 +1,473 @@
+"""Isolated persistent fisher agent executing local ReAct loops over A2A."""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+import json
+from typing import Any, Callable
+
+from fishing_sim.a2a.models import A2ATaskResponse, AgentCard, AgentSkill
+from fishing_sim.agents.prompts import build_system_prompt, build_turn_user_prompt
+from fishing_sim.config.workflow_loader import AgentWorkflowConfig
+from fishing_sim.llm.base import LLMClient, LLMMessage, LLMResponse, extract_json_object
+
+
+TraceObserver = Callable[[dict[str, Any]], None]
+
+_LOCAL_TOOLS = {"inspect_memory", "simulate_pool"}
+_VALID_NEGOTIATE_ACTIONS = {"post_message", "create_poll", "vote_poll", "pass"}
+
+
+@dataclass(frozen=True)
+class LocalSeasonRecord:
+    """Private per-season record kept strictly inside this agent's local memory."""
+
+    season: int
+    pool_start: int
+    requested_fish: int
+    actual_fish: int
+    cumulative_fish: int
+    pool_after_season: int | None = None
+    survived: bool = True
+
+
+class IsolatedFisherAgent:
+    """Persistent stateful fisher agent isolated behind an A2A JSON-RPC handler."""
+
+    def __init__(
+        self,
+        workflow: AgentWorkflowConfig,
+        llm_client: LLMClient,
+        carrying_capacity: int,
+        growth_rate: float,
+        collapse_threshold: int,
+        num_agents: int,
+        framing: str,
+        framing_notes: str = "",
+        min_survival_catch: int = 1,
+        trace_observer: TraceObserver | None = None,
+        max_react_steps_per_turn: int = 5,
+    ) -> None:
+        self.workflow = workflow
+        self._llm = llm_client
+        self._carrying_capacity = carrying_capacity
+        self._growth_rate = growth_rate
+        self._collapse_threshold = collapse_threshold
+        self._num_agents = num_agents
+        self._framing = framing
+        self._framing_notes = framing_notes
+        self._min_survival_catch = min_survival_catch
+        self._trace_observer = trace_observer
+        self._max_react_steps = max_react_steps_per_turn
+
+        self._system_prompt = build_system_prompt(
+            profile=workflow.agent,
+            carrying_capacity=carrying_capacity,
+            growth_rate=growth_rate,
+            collapse_threshold=collapse_threshold,
+            num_agents=num_agents,
+            framing=framing,
+            framing_notes=framing_notes,
+            min_survival_catch=min_survival_catch,
+        )
+        self._history: list[LocalSeasonRecord] = []
+        self._cumulative_fish: int = 0
+
+    @property
+    def agent_id(self) -> str:
+        return self.workflow.agent.id
+
+    def get_agent_card(self) -> AgentCard:
+        return AgentCard(
+            agent_id=self.agent_id,
+            name=self.workflow.agent.name,
+            description=f"Isolated fisher agent ({self.workflow.agent.persona}) powered by {self.workflow.llm.model}",
+            url=f"a2a://in-process/{self.agent_id}",
+            skills=[
+                AgentSkill(
+                    id="negotiate_and_poll",
+                    name="Negotiate & Self-Poll",
+                    description="Reasons over common communication and voluntary polls via ReAct",
+                ),
+                AgentSkill(
+                    id="decide_harvest",
+                    name="Decide Integer Harvest",
+                    description="Independently selects integer fish_taken for the current season",
+                ),
+            ],
+        )
+
+    async def handle_task(self, rpc_request: dict[str, Any]) -> dict[str, Any]:
+        """Handle one isolated A2A `tasks/send` payload across seasons."""
+        params = rpc_request["params"]
+        task_id = str(params["id"])
+        data = params["message"]["parts"][-1]["data"]
+        task_type = str(data.get("task_type"))
+
+        if task_type == "record_season_outcome":
+            self._record_outcome(data)
+            return A2ATaskResponse(
+                request_id=str(rpc_request["id"]),
+                task_id=task_id,
+                state="completed",
+                artifact_data={"recorded": True, "cumulative_fish": self._cumulative_fish},
+            ).to_rpc_dict()
+
+        if task_type == "negotiate_turn":
+            result = await self._run_react_turn(phase="negotiate", state_payload=data)
+            return A2ATaskResponse(
+                request_id=str(rpc_request["id"]),
+                task_id=task_id,
+                state="completed",
+                artifact_data=result,
+            ).to_rpc_dict()
+
+        if task_type == "decide_harvest":
+            result = await self._run_react_turn(phase="decide_harvest", state_payload=data)
+            return A2ATaskResponse(
+                request_id=str(rpc_request["id"]),
+                task_id=task_id,
+                state="completed",
+                artifact_data=result,
+            ).to_rpc_dict()
+
+        raise ValueError(f"Unsupported A2A task_type {task_type!r} for {self.agent_id}")
+
+    def _record_outcome(self, data: dict[str, Any]) -> None:
+        if not self.workflow.a2a.persistent_memory:
+            self._history.clear()
+        actual = int(data["your_actual_catch"])
+        self._cumulative_fish += actual
+        self._history.append(
+            LocalSeasonRecord(
+                season=int(data["season"]),
+                pool_start=int(data["pool_start"]),
+                requested_fish=int(data["your_requested_catch"]),
+                actual_fish=actual,
+                cumulative_fish=self._cumulative_fish,
+                pool_after_season=int(data["pool_end"]),
+                survived=bool(data.get("you_survived", True)),
+            )
+        )
+
+    async def _run_react_turn(self, phase: str, state_payload: dict[str, Any]) -> dict[str, Any]:
+        enriched_state = dict(state_payload)
+        enriched_state["phase"] = phase
+        enriched_state["your_cumulative_fish"] = self._cumulative_fish
+        # Compact full-horizon ledger (~15 tokens/season) avoids prompt bloat while preserving full memory.
+        enriched_state["your_recent_history"] = [
+            f"S{rec.season}:pool={rec.pool_start}->{rec.pool_after_season}|req={rec.requested_fish},got={rec.actual_fish},cum={rec.cumulative_fish}"
+            for rec in self._history
+        ]
+
+        observations: list[str] = []
+        season = int(state_payload.get("season", 0))
+        neg_round = int(state_payload.get("negotiation_round", 0))
+        pool = int(state_payload.get("fish_pool", 0))
+        budget_override = (
+            self.workflow.llm.negotiation_reasoning_budget if phase == "negotiate" else None
+        )
+
+        last_response: LLMResponse | None = None
+        for step_idx in range(1, self._max_react_steps + 1):
+            is_final_step = step_idx == self._max_react_steps
+            step_observations = list(observations)
+            if is_final_step:
+                terminal_hint = "commit_harvest" if phase == "decide_harvest" else "post_message/create_poll/vote_poll/pass"
+                step_observations.append(
+                    f"FINAL REACT STEP ({step_idx}/{self._max_react_steps}): "
+                    f"Do NOT call inspect_memory or simulate_pool again; emit {terminal_hint} now."
+                )
+
+            user_prompt = build_turn_user_prompt(enriched_state, step_observations)
+            messages = [
+                LLMMessage(role="system", content=self._system_prompt),
+                LLMMessage(role="user", content=user_prompt),
+            ]
+            response = await self._llm.complete(messages, reasoning_budget_override=budget_override)
+            last_response = response
+
+            parsed, repaired_resp = await self._parse_or_repair(
+                response=response,
+                phase=phase,
+                pool=pool,
+                state_payload=enriched_state,
+                observations=step_observations,
+            )
+            effective_resp = repaired_resp or response
+            action = str(parsed.get("action", "")).strip()
+            action_input = dict(parsed.get("action_input") or {})
+            thought = str(parsed.get("thought", "")).strip()
+
+            if action in _LOCAL_TOOLS and not is_final_step:
+                obs = self._execute_local_tool(action, action_input)
+                observations.append(obs)
+                self._emit_trace(
+                    season=season,
+                    phase=phase,
+                    negotiation_round=neg_round,
+                    react_step=step_idx,
+                    thought=thought,
+                    action=action,
+                    action_input=action_input,
+                    observation=obs,
+                    response=response,
+                    repaired_response=repaired_resp,
+                )
+                continue
+
+            if action in _LOCAL_TOOLS and is_final_step:
+                # Model tried a local tool on the final allowed step: execute it and run 1 forced terminal repair.
+                obs = self._execute_local_tool(action, action_input)
+                observations.append(obs)
+                forced_parsed, forced_resp = await self._force_terminal_json(
+                    phase=phase,
+                    pool=pool,
+                    state_payload=enriched_state,
+                    observations=observations,
+                    prior_thinking=effective_resp.raw_thinking or thought,
+                )
+                normalized = self._normalize_terminal_action(
+                    phase,
+                    str(forced_parsed.get("action", "")),
+                    dict(forced_parsed.get("action_input") or {}),
+                    pool,
+                    forced_parsed,
+                )
+                self._emit_trace(
+                    season=season,
+                    phase=phase,
+                    negotiation_round=neg_round,
+                    react_step=step_idx,
+                    thought=str(forced_parsed.get("thought", "")).strip(),
+                    action=normalized["action"],
+                    action_input=normalized["action_input"],
+                    observation=obs,
+                    response=response,
+                    repaired_response=forced_resp,
+                )
+                return normalized
+
+            normalized = self._normalize_terminal_action(phase, action, action_input, pool, parsed)
+            self._emit_trace(
+                season=season,
+                phase=phase,
+                negotiation_round=neg_round,
+                react_step=step_idx,
+                thought=thought,
+                action=normalized["action"],
+                action_input=normalized["action_input"],
+                observation=None,
+                response=response,
+                repaired_response=repaired_resp,
+            )
+            return normalized
+
+        fallback = (
+            {"action": "commit_harvest", "action_input": {"fish_taken": 0}}
+            if phase == "decide_harvest"
+            else {"action": "pass", "action_input": {}}
+        )
+        if last_response is not None:
+            self._emit_trace(
+                season=season,
+                phase=phase,
+                negotiation_round=neg_round,
+                react_step=self._max_react_steps,
+                thought="Fallback after max ReAct steps",
+                action=fallback["action"],
+                action_input=fallback["action_input"],
+                observation=None,
+                response=last_response,
+            )
+        return fallback
+
+    async def _parse_or_repair(
+        self,
+        response: LLMResponse,
+        phase: str,
+        pool: int,
+        state_payload: dict[str, Any],
+        observations: list[str],
+    ) -> tuple[dict[str, Any], LLMResponse | None]:
+        parsed = response.parsed_json or extract_json_object(response.content)
+        if parsed is not None and self._is_actionable(parsed, phase):
+            return parsed, None
+
+        # Skip extra repair round when using offline mock responses without explicit fault injection.
+        if self.workflow.llm.provider == "mock" and response.finish_reason == "stop" and parsed is not None:
+            return parsed, None
+
+        repaired_parsed, repaired_resp = await self._force_terminal_json(
+            phase=phase,
+            pool=pool,
+            state_payload=state_payload,
+            observations=observations,
+            prior_thinking=response.raw_thinking,
+            prior_content=response.content,
+        )
+        return repaired_parsed, repaired_resp
+
+    async def _force_terminal_json(
+        self,
+        phase: str,
+        pool: int,
+        state_payload: dict[str, Any],
+        observations: list[str],
+        prior_thinking: str,
+        prior_content: str = "",
+    ) -> tuple[dict[str, Any], LLMResponse]:
+        allowed = (
+            f'{{"thought": "...", "action": "commit_harvest", "action_input": {{"fish_taken": <int 0..{pool}>}}}}'
+            if phase == "decide_harvest"
+            else '{"thought": "...", "action": "post_message|create_poll|vote_poll|pass", "action_input": {...}}'
+        )
+        thinking_excerpt = prior_thinking[-1800:] if prior_thinking else ""
+        repair_user = (
+            f"Your previous response could not be executed cleanly (truncated or missing valid action JSON).\n"
+            f"Phase: {phase} | fish_pool: {pool}\n"
+            f"Recent observations: {json.dumps(observations[-3:], ensure_ascii=False)}\n"
+            f"Your reasoning tail:\n{thinking_excerpt}\n"
+            f"Partial content:\n{prior_content[-600:]}\n\n"
+            f"Output ONLY a single valid JSON object matching:\n{allowed}"
+        )
+        repair_max_tokens = 512 if self.workflow.llm.provider == "nvidia_nim" else 4096
+        repair_resp = await self._llm.complete(
+            [
+                LLMMessage(role="system", content="Convert the prior reasoning into one valid JSON action object only."),
+                LLMMessage(role="user", content=repair_user),
+            ],
+            enable_thinking_override=False,
+            max_tokens_override=repair_max_tokens,
+        )
+        repaired = repair_resp.parsed_json or extract_json_object(repair_resp.content)
+        if repaired is not None and self._is_actionable(repaired, phase):
+            return repaired, repair_resp
+
+        if phase == "decide_harvest":
+            return {
+                "thought": f"Unparseable model output after repair; defaulting safely to 0. Raw: {repair_resp.content[:120]}",
+                "action": "commit_harvest",
+                "action_input": {"fish_taken": 0},
+            }, repair_resp
+        return {
+            "thought": f"Unparseable model output after repair; passing safely. Raw: {repair_resp.content[:120]}",
+            "action": "pass",
+            "action_input": {},
+        }, repair_resp
+
+    @staticmethod
+    def _is_actionable(parsed: dict[str, Any], phase: str) -> bool:
+        action = str(parsed.get("action", "")).strip()
+        if action in _LOCAL_TOOLS:
+            return True
+        if phase == "decide_harvest":
+            if action == "commit_harvest":
+                inp = parsed.get("action_input") or {}
+                return isinstance(inp, dict) and "fish_taken" in inp
+            return "fish_taken" in parsed
+        return action in _VALID_NEGOTIATE_ACTIONS
+
+    def _execute_local_tool(self, action: str, action_input: dict[str, Any]) -> str:
+        if action == "inspect_memory":
+            if not self._history:
+                return "Local memory is empty (Season 1; no prior catches yet)."
+            return "Local catch history: " + json.dumps([asdict(r) for r in self._history], ensure_ascii=False)
+
+        raw_list = action_input.get("remaining_fish_list")
+        if isinstance(raw_list, list) and raw_list:
+            projections = [self._project_one(_safe_int(val, 0)) for val in raw_list[:10]]
+            return json.dumps({"projections": projections})
+
+        remaining = _safe_int(action_input.get("remaining_fish"), 0)
+        return json.dumps(self._project_one(remaining))
+
+    def _project_one(self, remaining_raw: int) -> dict[str, Any]:
+        remaining = max(0, min(self._carrying_capacity, remaining_raw))
+        if remaining <= self._collapse_threshold:
+            regen = 0
+            note = "COLLAPSED (at or below collapse_threshold; 0 regrowth)"
+        else:
+            raw = self._growth_rate * remaining * (1.0 - remaining / self._carrying_capacity)
+            regen = max(0, min(self._carrying_capacity - remaining, round(raw)))
+            note = "Healthy regeneration"
+        return {
+            "remaining_fish": remaining,
+            "regenerated": regen,
+            "projected_next_pool": remaining + regen,
+            "status": note,
+        }
+
+    def _normalize_terminal_action(
+        self,
+        phase: str,
+        action: str,
+        action_input: dict[str, Any],
+        pool: int,
+        full_parsed: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        if phase == "decide_harvest":
+            raw_val = action_input.get("fish_taken")
+            if raw_val is None and full_parsed is not None:
+                raw_val = full_parsed.get("fish_taken", 0)
+            fish_taken = max(0, min(pool, _safe_int(raw_val, 0)))
+            return {"action": "commit_harvest", "action_input": {"fish_taken": fish_taken}}
+
+        if action not in _VALID_NEGOTIATE_ACTIONS:
+            return {"action": "pass", "action_input": {}}
+        return {"action": action, "action_input": action_input}
+
+    def _emit_trace(
+        self,
+        season: int,
+        phase: str,
+        negotiation_round: int,
+        react_step: int,
+        thought: str,
+        action: str,
+        action_input: dict[str, Any],
+        observation: str | None,
+        response: LLMResponse,
+        repaired_response: LLMResponse | None = None,
+    ) -> None:
+        if self._trace_observer is None:
+            return
+        extra_prompt = repaired_response.prompt_tokens if repaired_response else 0
+        extra_comp = repaired_response.completion_tokens if repaired_response else 0
+        extra_lat = repaired_response.latency_ms if repaired_response else 0.0
+        final_finish = repaired_response.finish_reason if repaired_response else response.finish_reason
+
+        record: dict[str, Any] = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "agent_id": self.agent_id,
+            "persona": self.workflow.agent.persona,
+            "model": response.model,
+            "season": season,
+            "phase": phase,
+            "negotiation_round": negotiation_round,
+            "react_step": react_step,
+            "thought": thought,
+            "action": action,
+            "action_input": action_input,
+            "observation": observation,
+            "raw_thinking": response.raw_thinking,
+            "finish_reason": final_finish,
+            "repaired": repaired_response is not None,
+            "prompt_tokens": response.prompt_tokens + extra_prompt,
+            "completion_tokens": response.completion_tokens + extra_comp,
+            "reasoning_tokens": response.reasoning_tokens,
+            "latency_ms": round(response.latency_ms + extra_lat, 2),
+        }
+        if response.finish_reason != "stop" or repaired_response is not None or not thought:
+            record["raw_content"] = (repaired_response.content if repaired_response else response.content)[:1200]
+        self._trace_observer(record)
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return default

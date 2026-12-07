@@ -1,0 +1,21 @@
+agent:
+  id: fisher_4
+  name: "Fisher 4"
+  persona: "neutral"
+
+llm:
+  provider: openai_compatible
+  base_url: "http://localhost:11434/v1"
+  base_url_env: "LOCAL_LLM_BASE_URL"
+  api_key_env: "LOCAL_NIM_API_KEY"
+  model: "deepseek-r1:14b"
+  enable_thinking: true
+  max_tokens: 16384
+  temperature: 0.6
+  top_p: 0.95
+  timeout_seconds: 600.0
+  max_concurrency: 1
+
+a2a:
+  transport: in_process
+  persistent_memory: true
