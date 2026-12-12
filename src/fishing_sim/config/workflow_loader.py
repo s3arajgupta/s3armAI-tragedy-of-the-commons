@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 from typing import Any
@@ -16,7 +16,7 @@ from fishing_sim.env.pool import PoolConfig
 DEFAULT_NIM_BASE_URL = "https://integrate.api.nvidia.com/v1"
 DEFAULT_NIM_MODEL = "nvidia/nemotron-3.5-lightning-30b-a3b"
 
-VALID_REASONING_DIALECTS = {"auto", "nim", "openrouter", "openai", "chat_template", "none"}
+VALID_REASONING_DIALECTS = {"auto", "nim", "openrouter", "openai", "gemini", "chat_template", "none"}
 VALID_REASONING_EFFORTS = {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 
@@ -58,6 +58,15 @@ _PROVIDER_PRESETS: dict[str, ProviderPreset] = {
         fallback_api_key_envs=("OPENAI_API_KEY",),
         default_model="o4-mini",
         default_reasoning_dialect="openai",
+        require_api_key_on_default_host=True,
+        default_reasoning_budget=None,
+    ),
+    "google_ai_studio": ProviderPreset(
+        default_base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        default_api_key_env="GEMINI_API_KEY",
+        fallback_api_key_envs=("GEMINI_API_KEY", "GOOGLE_API_KEY"),
+        default_model="gemini-2.5-flash",
+        default_reasoning_dialect="gemini",
         require_api_key_on_default_host=True,
         default_reasoning_budget=None,
     ),
@@ -158,15 +167,15 @@ class LLMConfig:
             raise ValueError("reasoning_budget must be positive when set")
 
         dialect = self.resolve_reasoning_dialect()
-        if dialect == "openrouter" and self.reasoning_budget is not None and self.reasoning_effort is not None:
+        if dialect in {"openrouter", "gemini"} and self.reasoning_budget is not None and self.reasoning_effort is not None:
             raise ValueError(
-                "OpenRouter accepts either reasoning_effort or reasoning_budget, not both in the same agent config; "
+                f"{dialect} dialect accepts either reasoning_effort or reasoning_budget, not both in the same agent config; "
                 "use negotiation_reasoning_budget for a negotiation-only token cap"
             )
         if (
             self.enable_thinking
             and self.reasoning_budget is not None
-            and dialect in {"nim", "openrouter"}
+            and dialect in {"nim", "openrouter", "gemini"}
             and self.reasoning_budget >= self.max_tokens
         ):
             raise ValueError(
@@ -176,7 +185,7 @@ class LLMConfig:
         if self.negotiation_reasoning_budget is not None:
             if self.negotiation_reasoning_budget <= 0:
                 raise ValueError("negotiation_reasoning_budget must be positive when set")
-            if dialect in {"nim", "openrouter"} and self.negotiation_reasoning_budget >= self.max_tokens:
+            if dialect in {"nim", "openrouter", "gemini"} and self.negotiation_reasoning_budget >= self.max_tokens:
                 raise ValueError(
                     f"max_tokens ({self.max_tokens}) must exceed negotiation_reasoning_budget "
                     f"({self.negotiation_reasoning_budget})"

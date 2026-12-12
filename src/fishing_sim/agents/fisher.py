@@ -197,7 +197,7 @@ class IsolatedFisherAgent:
             )
             effective_resp = repaired_resp or response
             action = str(parsed.get("action", "")).strip()
-            action_input = dict(parsed.get("action_input") or {})
+            action_input = _coerce_action_input(parsed)
             thought = str(parsed.get("thought", "")).strip()
 
             if action in _LOCAL_TOOLS and not is_final_step:
@@ -231,7 +231,7 @@ class IsolatedFisherAgent:
                 normalized = self._normalize_terminal_action(
                     phase,
                     str(forced_parsed.get("action", "")),
-                    dict(forced_parsed.get("action_input") or {}),
+                    _coerce_action_input(forced_parsed),
                     pool,
                     forced_parsed,
                 )
@@ -333,7 +333,12 @@ class IsolatedFisherAgent:
             f"Output ONLY a single valid JSON object matching:\n{allowed}"
         )
         dialect = self.workflow.llm.resolve_reasoning_dialect()
-        repair_cap = 1024 if dialect in {"nim", "openrouter", "chat_template"} else 4096
+        if dialect in {"nim", "openrouter", "chat_template"}:
+            repair_cap = 1024
+        elif dialect == "gemini":
+            repair_cap = 2048
+        else:
+            repair_cap = 4096
         repair_max_tokens = min(repair_cap, self.workflow.llm.max_tokens)
         repair_resp = await self._llm.complete(
             [
@@ -362,14 +367,26 @@ class IsolatedFisherAgent:
     @staticmethod
     def _is_actionable(parsed: dict[str, Any], phase: str) -> bool:
         action = str(parsed.get("action", "")).strip()
+        raw_inp = parsed.get("action_input")
+        if raw_inp is not None and not isinstance(raw_inp, dict):
+            return False
+        inp = raw_inp if isinstance(raw_inp, dict) else {}
+
         if action in _LOCAL_TOOLS:
             return True
         if phase == "decide_harvest":
             if action == "commit_harvest":
-                inp = parsed.get("action_input") or {}
-                return isinstance(inp, dict) and "fish_taken" in inp
+                return "fish_taken" in inp
             return "fish_taken" in parsed
-        return action in _VALID_NEGOTIATE_ACTIONS
+        if action not in _VALID_NEGOTIATE_ACTIONS:
+            return False
+        if action == "post_message":
+            return bool(str(inp.get("text") or "").strip())
+        if action == "create_poll":
+            return bool(str(inp.get("question") or "").strip())
+        if action == "vote_poll":
+            return bool(str(inp.get("poll_id") or "").strip() and str(inp.get("option") or "").strip())
+        return True
 
     def _execute_local_tool(self, action: str, action_input: dict[str, Any]) -> str:
         if action == "inspect_memory":
@@ -477,6 +494,11 @@ class IsolatedFisherAgent:
         if response.finish_reason != "stop" or repaired_response is not None or not thought:
             record["raw_content"] = (repaired_response.content if repaired_response else response.content)[:1200]
         self._trace_observer(record)
+
+
+def _coerce_action_input(parsed: dict[str, Any]) -> dict[str, Any]:
+    raw = parsed.get("action_input")
+    return dict(raw) if isinstance(raw, dict) else {}
 
 
 def _safe_int(value: Any, default: int = 0) -> int:

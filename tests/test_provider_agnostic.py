@@ -11,8 +11,8 @@ import httpx
 import pytest
 
 from fishing_sim.cli import main
-from fishing_sim.config.workflow_loader import LLMConfig, load_agent_workflow, load_scenario
-from fishing_sim.llm.base import LLMMessage
+from fishing_sim.config.workflow_loader import A2AConfig, AgentProfileConfig, AgentWorkflowConfig, LLMConfig, load_scenario
+from fishing_sim.llm.base import LLMMessage, LLMResponse, split_think_tags
 from fishing_sim.llm.openai_compat import LLMClientError, OpenAICompatLLMClient
 from fishing_sim.sim.runner import SimulationRunner
 
@@ -273,3 +273,172 @@ def test_runner_aggregates_cost_and_keys_semaphores_by_api_key(tmp_path: Path, m
     f1_trace = json.loads((summary.run_dir / "agents" / "fisher_1_traces.jsonl").read_text(encoding="utf-8").splitlines()[0])
     assert f1_trace["cost_usd"] == pytest.approx(0.002)
     assert f1_trace["served_by_provider"] == "Together"
+
+
+def test_google_ai_studio_thinking_config_thought_tags_and_deep_merge(monkeypatch) -> None:
+    captured_payloads: list[dict] = []
+    captured_headers: list[dict] = []
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        captured_payloads.append(json.loads(request.content.decode("utf-8")))
+        captured_headers.append(dict(request.headers))
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemini-2.5-flash",
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": '<thought>Checking logistic growth curve for K=32.</thought>{"thought": "Take 3 fish", "action": "commit_harvest", "action_input": {"fish_taken": 3}}',
+                        },
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 90,
+                    "completion_tokens": 40,
+                    "completion_tokens_details": {"reasoning_tokens": 22},
+                },
+            },
+        )
+
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "g-fallback-key")
+
+    cfg = LLMConfig(
+        provider="google_ai_studio",
+        model="gemini-2.5-flash",
+        reasoning_budget=4096,
+        negotiation_reasoning_budget=1024,
+        max_tokens=16384,
+        extra_body={"google": {"cached_content": "cache_123"}},
+    )
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = OpenAICompatLLMClient(cfg, client=http)
+
+    resp = asyncio.run(client.complete([LLMMessage(role="user", content="decide")]))
+    asyncio.run(client.complete([LLMMessage(role="user", content="repair")], enable_thinking_override=False))
+    asyncio.run(http.aclose())
+
+    assert captured_headers[0]["authorization"] == "Bearer g-fallback-key"
+    assert captured_payloads[0]["google"] == {
+        "thinking_config": {"include_thoughts": True, "thinking_budget": 4096},
+        "cached_content": "cache_123",
+    }
+    assert captured_payloads[1]["google"]["thinking_config"] == {"include_thoughts": False, "thinking_budget": 256}
+    assert resp.raw_thinking == "Checking logistic growth curve for K=32."
+    assert resp.parsed_json == {"thought": "Take 3 fish", "action": "commit_harvest", "action_input": {"fish_taken": 3}}
+
+    # Scenario file loads cleanly for google_ai_studio.
+    sc = load_scenario("configs/scenarios/sustainable_google_ai_studio.yaml")
+    assert all(wf.llm.provider == "google_ai_studio" for wf in sc.agent_workflows)
+    assert all(wf.llm.resolve_reasoning_dialect() == "gemini" for wf in sc.agent_workflows)
+
+
+def test_split_think_tags_handles_unclosed_truncated_blocks() -> None:
+    cleaned, thoughts = split_think_tags("<thought>Halfway through calculating MSY when max_tokens hit")
+    assert cleaned == ""
+    assert thoughts == "Halfway through calculating MSY when max_tokens hit"
+
+    cleaned2, thoughts2 = split_think_tags("Prefix <think>Truncated reasoning tail")
+    assert cleaned2 == "Prefix"
+    assert thoughts2 == "Truncated reasoning tail"
+
+
+def test_malformed_non_dict_action_input_triggers_repair_instead_of_crashing() -> None:
+    from fishing_sim.agents.fisher import IsolatedFisherAgent
+
+    class _BadActionInputLLM:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def complete(
+            self,
+            messages: list[LLMMessage],
+            *,
+            enable_thinking_override: bool | None = None,
+            reasoning_budget_override: int | None = None,
+            max_tokens_override: int | None = None,
+        ) -> LLMResponse:
+            self.calls += 1
+            if enable_thinking_override is False:
+                good = {"thought": "Fixed message format", "action": "post_message", "action_input": {"text": "Let us cap at 3."}}
+                return LLMResponse(content=json.dumps(good), raw_thinking="", parsed_json=good, model="stub", finish_reason="stop")
+            bad = {"thought": "Proposing cap", "action": "post_message", "action_input": "Let us cap at 3."}
+            return LLMResponse(content=json.dumps(bad), raw_thinking="Thinking about cap.", parsed_json=bad, model="stub", finish_reason="stop")
+
+    wf = AgentWorkflowConfig(
+        agent=AgentProfileConfig(id="f1", name="F1"),
+        llm=LLMConfig(provider="google_ai_studio", reasoning_budget=2048, max_tokens=8192),
+        a2a=A2AConfig(),
+        source_path=Path("dummy.yaml"),
+    )
+    stub = _BadActionInputLLM()
+    agent = IsolatedFisherAgent(
+        workflow=wf,
+        llm_client=stub,
+        carrying_capacity=32,
+        growth_rate=0.5,
+        collapse_threshold=0,
+        num_agents=4,
+        framing="sustainable",
+    )
+    resp = asyncio.run(
+        agent.handle_task(
+            {
+                "jsonrpc": "2.0",
+                "id": "req1",
+                "method": "tasks/send",
+                "params": {
+                    "id": "t1",
+                    "sessionId": "s1",
+                    "message": {
+                        "role": "user",
+                        "parts": [{"kind": "data", "data": {"task_type": "negotiate_turn", "season": 1, "fish_pool": 32}}],
+                    },
+                },
+            }
+        )
+    )
+    assert stub.calls == 2
+    assert resp["result"]["artifacts"][0]["parts"][-1]["data"] == {
+        "action": "post_message",
+        "action_input": {"text": "Let us cap at 3."},
+    }
+
+
+def test_runner_context_manager_and_float_retry_after_non_json_recovery(tmp_path: Path, monkeypatch) -> None:
+    attempts = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return httpx.Response(429, headers={"Retry-After": "0.0"}, text="busy")
+        if attempts == 2:
+            return httpx.Response(200, text="<html>proxy hiccup</html>")
+        return httpx.Response(
+            200,
+            json={
+                "model": "gemini-2.5-flash",
+                "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": '{"thought":"ok","action":"pass","action_input":{}}'}}],
+            },
+        )
+
+    monkeypatch.setenv("GEMINI_API_KEY", "g-test")
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    client = OpenAICompatLLMClient(LLMConfig(provider="google_ai_studio", max_retries=3), client=http)
+    resp = asyncio.run(client.complete([LLMMessage(role="user", content="ping")]))
+    asyncio.run(http.aclose())
+    assert attempts == 3
+    assert resp.parsed_json["action"] == "pass"
+
+    sc = load_scenario("configs/scenarios/sustainable_google_ai_studio.yaml")
+
+    async def _run_ctx() -> int:
+        async with SimulationRunner(sc, runs_dir=tmp_path, use_mock_llm=False, printer=lambda _: None) as r:
+            return len(r._http_clients)
+
+    assert asyncio.run(_run_ctx()) >= 1
+

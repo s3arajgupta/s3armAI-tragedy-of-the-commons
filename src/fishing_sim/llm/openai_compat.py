@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import ipaddress
+import random
 import time
 from typing import Any
 from urllib.parse import urlparse
@@ -115,11 +116,47 @@ def _apply_openai_reasoning(
         payload["reasoning_effort"] = "none" if cfg.reasoning_effort == "none" else "low"
 
 
+def _deep_merge_dict(target: dict[str, Any], updates: dict[str, Any]) -> None:
+    """Recursively merge nested mapping overrides without clobbering sibling keys."""
+    for key, val in updates.items():
+        if isinstance(val, dict) and isinstance(target.get(key), dict):
+            _deep_merge_dict(target[key], val)
+        else:
+            target[key] = val
+
+
+def _apply_gemini_reasoning(
+    payload: dict[str, Any],
+    cfg: LLMConfig,
+    use_thinking: bool,
+    reasoning_budget_override: int | None,
+    max_tokens: int,
+) -> None:
+    """Apply Google AI Studio OpenAI-compatible thinking_config & reasoning_effort controls."""
+    thinking_cfg: dict[str, Any] = {"include_thoughts": bool(use_thinking)}
+    if use_thinking:
+        if reasoning_budget_override is not None:
+            thinking_cfg["thinking_budget"] = _clamp_reasoning_budget(reasoning_budget_override, max_tokens)
+        elif cfg.reasoning_budget is not None:
+            thinking_cfg["thinking_budget"] = _clamp_reasoning_budget(cfg.reasoning_budget, max_tokens)
+        elif cfg.reasoning_effort is not None:
+            payload["reasoning_effort"] = cfg.reasoning_effort
+    else:
+        # Use safe non-zero floor on repair/disabled calls because Gemini 2.5 Pro and 3/4 forbid 0/none on some tiers.
+        if cfg.reasoning_effort is not None:
+            payload["reasoning_effort"] = "low"
+        elif cfg.reasoning_budget is not None or reasoning_budget_override is not None:
+            thinking_cfg["thinking_budget"] = min(256, max(128, max_tokens // 8))
+
+    payload["google"] = {"thinking_config": thinking_cfg}
+
+
 _REASONING_ADAPTERS = {
     "nim": _apply_nim_reasoning,
     "chat_template": _apply_chat_template_reasoning,
     "openrouter": _apply_openrouter_reasoning,
     "openai": _apply_openai_reasoning,
+    "gemini": _apply_gemini_reasoning,
 }
 
 
@@ -180,7 +217,7 @@ class OpenAICompatLLMClient:
             adapter(payload, self.config, use_thinking, reasoning_budget_override, max_tokens)
 
         if self.config.extra_body:
-            payload.update(self.config.extra_body)
+            _deep_merge_dict(payload, self.config.extra_body)
         return payload
 
     async def complete(
@@ -272,14 +309,31 @@ class OpenAICompatLLMClient:
                 continue
 
             if resp.status_code == 200:
-                return dict(resp.json())
+                try:
+                    body = resp.json()
+                except ValueError as exc:
+                    last_error = exc
+                    if attempt >= self.config.max_retries:
+                        raise LLMClientError(f"Non-JSON 200 response from {url}: {resp.text[:300]}") from exc
+                    await asyncio.sleep(min(20.0, 1.5 * (2**attempt)) * random.uniform(0.8, 1.2))
+                    continue
+                if not isinstance(body, dict):
+                    raise LLMClientError(f"Unexpected JSON root from {url}: expected object, got {type(body).__name__}")
+                return dict(body)
 
             retryable = resp.status_code in {429, 500, 502, 503, 504}
             if not retryable or attempt >= self.config.max_retries:
                 raise LLMClientError(f"HTTP {resp.status_code} from {url}: {resp.text[:500]}")
 
-            retry_after = resp.headers.get("Retry-After")
-            delay = float(retry_after) if retry_after and retry_after.isdigit() else min(30.0, 2.0 * (2**attempt))
+            retry_after_raw = resp.headers.get("Retry-After")
+            delay: float | None = None
+            if retry_after_raw:
+                try:
+                    delay = max(0.0, float(retry_after_raw))
+                except ValueError:
+                    delay = None
+            if delay is None:
+                delay = min(30.0, 2.0 * (2**attempt)) * random.uniform(0.8, 1.2)
             await asyncio.sleep(delay)
 
         raise LLMClientError(f"Request to {url} failed after retries: {last_error}")

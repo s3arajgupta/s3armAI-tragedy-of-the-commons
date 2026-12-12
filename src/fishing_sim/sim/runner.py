@@ -111,6 +111,21 @@ class SimulationRunner:
         self._llm_clients.append(client)
         return client
 
+    async def close(self) -> None:
+        """Close all owned HTTP connection pools and client handles."""
+        await asyncio.gather(
+            *(client.close() for client in self._llm_clients),
+            *(http.aclose() for http in self._http_clients.values()),
+            return_exceptions=True,
+        )
+        self._http_clients.clear()
+
+    async def __aenter__(self) -> SimulationRunner:
+        return self
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        await self.close()
+
     async def run(self) -> SimulationSummary:
         """Execute seasons 1..T until completion or fishery collapse."""
         resolutions: list[SeasonResolution] = []
@@ -159,11 +174,7 @@ class SimulationRunner:
                     self._print(f"[Season {season}] Fishery collapsed (escapement={resolution.escapement}); stopping early.")
                     break
         finally:
-            await asyncio.gather(
-                *(client.close() for client in self._llm_clients),
-                *(http.aclose() for http in self._http_clients.values()),
-                return_exceptions=True,
-            )
+            await self.close()
 
         polls = [p.to_public_dict() for p in self.common_room.polls.values()]
         report_path = self.logger.write_report(

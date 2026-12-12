@@ -8,7 +8,8 @@ import re
 from typing import Any, Protocol
 
 
-_THINK_BLOCK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+_THINK_BLOCK_RE = re.compile(r"<(think|thought)>(.*?)</\1>", re.DOTALL | re.IGNORECASE)
+_UNCLOSED_THINK_RE = re.compile(r"<(think|thought)>(.*)\Z", re.DOTALL | re.IGNORECASE)
 _CODE_FENCE_BODY_RE = re.compile(r"```(?:json)?\s*(.*?)\s*```", re.DOTALL | re.IGNORECASE)
 
 
@@ -81,15 +82,24 @@ def extract_reasoning_text(message: dict[str, Any]) -> str | None:
 
 
 def split_think_tags(raw_content: str, explicit_reasoning: str | None = None) -> tuple[str, str]:
-    """Separate inline `<think>...</think>` blocks from final content without losing reasoning."""
-    inline_thoughts = [m.group(1).strip() for m in _THINK_BLOCK_RE.finditer(raw_content) if m.group(1).strip()]
+    """Separate inline `<think>`/`<thought>` blocks (closed or truncated) from visible content."""
+    inline_thoughts = [m.group(2).strip() for m in _THINK_BLOCK_RE.finditer(raw_content) if m.group(2).strip()]
     cleaned_content = _THINK_BLOCK_RE.sub("", raw_content).strip()
+
+    # Handle truncated reasoning when max_tokens cut off before the closing </think> or </thought> tag.
+    unclosed = _UNCLOSED_THINK_RE.search(cleaned_content)
+    if unclosed:
+        tail_thought = unclosed.group(2).strip()
+        if tail_thought:
+            inline_thoughts.append(tail_thought)
+        cleaned_content = cleaned_content[: unclosed.start()].strip()
 
     parts: list[str] = []
     if explicit_reasoning and explicit_reasoning.strip():
         parts.append(explicit_reasoning.strip())
-    if inline_thoughts:
-        parts.extend(inline_thoughts)
+    for thought in inline_thoughts:
+        if thought not in parts:
+            parts.append(thought)
 
     return cleaned_content, "\n\n".join(parts)
 

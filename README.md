@@ -1,12 +1,12 @@
 # Isolated LLM Multi-Agent Tragedy of the Commons (`fishing-sim`)
 
-An in-process multi-agent CLI simulation where autonomous reasoning LLMs (**OpenRouter**, **NVIDIA NIM**, **OpenAI**, **NVIDIA Brev / vLLM / SGLang**, or local Ollama models) share a finite integer fish pool with **zero external governance**, **hidden individual catches**, **voluntary non-binding polls**, **strict A2A isolation**, and **starvation stakes** (`min_survival_catch = 1`).
+An in-process multi-agent CLI simulation where autonomous reasoning LLMs (**Google AI Studio / Gemini**, **OpenRouter**, **NVIDIA NIM**, **OpenAI**, **NVIDIA Brev / vLLM / SGLang**, or local Ollama models) share a finite integer fish pool with **zero external governance**, **hidden individual catches**, **voluntary non-binding polls**, **strict A2A isolation**, and **starvation stakes** (`min_survival_catch = 1`).
 
 ---
 
 ## Key Features
 
-- **Provider-Agnostic OpenAI-Compatible Client:** Supports `openrouter`, `nvidia_nim`, `openai`, `vllm` (Brev GPU / SGLang / vLLM), `openai_compatible` (Ollama / llama.cpp), and `mock`, with automatic per-provider reasoning parameter adaptation and strict stateless per-agent HTTP requests.
+- **Provider-Agnostic OpenAI-Compatible Client:** Supports `google_ai_studio`, `openrouter`, `nvidia_nim`, `openai`, `vllm` (Brev GPU / SGLang / vLLM), `openai_compatible` (Ollama / llama.cpp), and `mock`, with automatic per-provider reasoning parameter adaptation and strict stateless per-agent HTTP requests.
 - **Heterogeneous Multi-Model Agents:** Each agent can run a different model, provider, API key, and thinking budget—configured in `configs/agents*/<agent>/workflow.yaml`, via scenario `llm_overrides`, or from CLI flags.
 - **Zero Governance, Physics Only:** Static carrying capacity `K` (`32`), logistic integer regeneration (`R + round(r * R * (1 - R / K))`), Hamilton largest-remainder rationing on over-demand, biological collapse at `R <= 0`, and optional `min_survival_catch` starvation elimination.
 - **Strict A2A Isolation (`a2a_wire.jsonl`):** Every agent runs behind a JSON-RPC `tasks/send` boundary with deep JSON serialization. Agents only see public common-room comms, `fish_pool`, survival status, and their own private history—never peers' catches or CoT.
@@ -45,6 +45,7 @@ cp .env.example .env
 ```
 
 Set whichever backend you are using in `.env`:
+- **Google AI Studio (Gemini):** `GEMINI_API_KEY=...` (great for fast small experiments)
 - **OpenRouter:** `OPENROUTER_API_KEY=sk-or-...`
 - **NVIDIA NIM:** `NVIDIA_API_KEY_1`..`NVIDIA_API_KEY_4` (or shared `NVIDIA_API_KEY=nvapi-...`)
 - **OpenAI:** `OPENAI_API_KEY=sk-...`
@@ -58,6 +59,12 @@ Set whichever backend you are using in `.env`:
 
 ```bash
 fishing-sim run --scenario configs/scenarios/sustainable_openrouter.yaml --mock
+```
+
+### Google AI Studio (Gemini Fast Experiments)
+
+```bash
+fishing-sim run --scenario configs/scenarios/sustainable_google_ai_studio.yaml
 ```
 
 ### OpenRouter (Single Model or Heterogeneous Models)
@@ -103,7 +110,7 @@ fishing-sim run --scenario configs/scenarios/overexploit_nim.yaml \
 ```
 
 All CLI overrides:
-- `--provider nvidia_nim|openrouter|openai|vllm|openai_compatible|mock`
+- `--provider nvidia_nim|openrouter|openai|google_ai_studio|vllm|openai_compatible|mock`
 - `--model <model_id>`
 - `--base-url <url>`
 - `--reasoning-effort none|minimal|low|medium|high|xhigh|max`

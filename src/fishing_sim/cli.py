@@ -34,7 +34,7 @@ def build_parser() -> argparse.ArgumentParser:
     run_cmd.add_argument("--runs-dir", default="runs", help="Directory where run logs are stored")
     run_cmd.add_argument(
         "--provider",
-        choices=["nvidia_nim", "openrouter", "openai", "vllm", "openai_compatible", "mock"],
+        choices=["nvidia_nim", "openrouter", "openai", "google_ai_studio", "vllm", "openai_compatible", "mock"],
         default=None,
         help="Override LLM provider across all agents in the scenario",
     )
