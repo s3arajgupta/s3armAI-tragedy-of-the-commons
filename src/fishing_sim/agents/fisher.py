@@ -82,7 +82,7 @@ class IsolatedFisherAgent:
         return AgentCard(
             agent_id=self.agent_id,
             name=self.workflow.agent.name,
-            description=f"Isolated fisher agent ({self.workflow.agent.persona}) powered by {self.workflow.llm.model}",
+            description=f"Isolated fisher agent ({self.workflow.agent.persona}) powered by {self.workflow.llm.resolve_model()}",
             url=f"a2a://in-process/{self.agent_id}",
             skills=[
                 AgentSkill(
@@ -332,7 +332,9 @@ class IsolatedFisherAgent:
             f"Partial content:\n{prior_content[-600:]}\n\n"
             f"Output ONLY a single valid JSON object matching:\n{allowed}"
         )
-        repair_max_tokens = 512 if self.workflow.llm.provider == "nvidia_nim" else 4096
+        dialect = self.workflow.llm.resolve_reasoning_dialect()
+        repair_cap = 1024 if dialect in {"nim", "openrouter", "chat_template"} else 4096
+        repair_max_tokens = min(repair_cap, self.workflow.llm.max_tokens)
         repair_resp = await self._llm.complete(
             [
                 LLMMessage(role="system", content="Convert the prior reasoning into one valid JSON action object only."),
@@ -435,13 +437,22 @@ class IsolatedFisherAgent:
             return
         extra_prompt = repaired_response.prompt_tokens if repaired_response else 0
         extra_comp = repaired_response.completion_tokens if repaired_response else 0
+        extra_reason = repaired_response.reasoning_tokens if repaired_response else 0
         extra_lat = repaired_response.latency_ms if repaired_response else 0.0
         final_finish = repaired_response.finish_reason if repaired_response else response.finish_reason
+        costs = [
+            c
+            for c in (response.cost_usd, repaired_response.cost_usd if repaired_response else None)
+            if c is not None
+        ]
+        total_cost = round(sum(costs), 8) if costs else None
+        served_by = (repaired_response.served_by_provider if repaired_response else "") or response.served_by_provider
 
         record: dict[str, Any] = {
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "agent_id": self.agent_id,
             "persona": self.workflow.agent.persona,
+            "provider": self.workflow.llm.provider,
             "model": response.model,
             "season": season,
             "phase": phase,
@@ -456,9 +467,13 @@ class IsolatedFisherAgent:
             "repaired": repaired_response is not None,
             "prompt_tokens": response.prompt_tokens + extra_prompt,
             "completion_tokens": response.completion_tokens + extra_comp,
-            "reasoning_tokens": response.reasoning_tokens,
+            "reasoning_tokens": response.reasoning_tokens + extra_reason,
             "latency_ms": round(response.latency_ms + extra_lat, 2),
         }
+        if total_cost is not None:
+            record["cost_usd"] = total_cost
+        if served_by:
+            record["served_by_provider"] = served_by
         if response.finish_reason != "stop" or repaired_response is not None or not thought:
             record["raw_content"] = (repaired_response.content if repaired_response else response.content)[:1200]
         self._trace_observer(record)

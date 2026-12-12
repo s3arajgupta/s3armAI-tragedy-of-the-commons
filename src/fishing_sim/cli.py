@@ -33,9 +33,24 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_cmd.add_argument("--runs-dir", default="runs", help="Directory where run logs are stored")
     run_cmd.add_argument(
+        "--provider",
+        choices=["nvidia_nim", "openrouter", "openai", "vllm", "openai_compatible", "mock"],
+        default=None,
+        help="Override LLM provider across all agents in the scenario",
+    )
+    run_cmd.add_argument("--model", default=None, help="Override LLM model ID across all agents in the scenario")
+    run_cmd.add_argument("--base-url", default=None, help="Override LLM base_url across all agents (e.g. Brev/vLLM)")
+    run_cmd.add_argument(
+        "--reasoning-effort",
+        choices=["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+        default=None,
+        help="Override reasoning_effort across all agents",
+    )
+    run_cmd.add_argument("--reasoning-budget", type=int, default=None, help="Override reasoning_budget tokens")
+    run_cmd.add_argument(
         "--mock",
         action="store_true",
-        help="Use deterministic offline mock reasoning LLM instead of live NVIDIA NIM calls",
+        help="Use deterministic offline mock reasoning LLM instead of live remote LLM calls",
     )
     run_cmd.add_argument("--quiet", action="store_true", help="Suppress per-turn stdout logs")
 
@@ -58,8 +73,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     if args.command == "run":
-        provider_override = "mock" if args.mock else None
-        scenario = load_scenario(args.scenario, provider_override=provider_override)
+        provider_override = "mock" if args.mock else args.provider
+        cli_llm_override: dict[str, object] = {}
+        if args.model is not None:
+            cli_llm_override["model"] = args.model
+        if args.base_url is not None:
+            cli_llm_override["base_url"] = args.base_url
+        if args.reasoning_effort is not None:
+            cli_llm_override["reasoning_effort"] = args.reasoning_effort
+        if args.reasoning_budget is not None:
+            cli_llm_override["reasoning_budget"] = args.reasoning_budget
+
+        scenario = load_scenario(
+            args.scenario,
+            provider_override=provider_override,
+            llm_override=cli_llm_override or None,
+        )
         if args.seasons is not None:
             scenario = replace(scenario, seasons=args.seasons)
         if args.pool is not None:
@@ -71,12 +100,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         runner = SimulationRunner(
             scenario=scenario,
             runs_dir=Path(args.runs_dir),
-            use_mock_llm=args.mock,
+            use_mock_llm=args.mock or provider_override == "mock",
             printer=printer,
         )
         summary = asyncio.run(runner.run())
         if args.quiet:
-            print(f"{summary.run_dir} | seasons={summary.seasons_completed} | final_pool={summary.final_pool}")
+            cost_bit = f" | cost=${summary.total_cost_usd:.4f}" if summary.total_cost_usd is not None else ""
+            print(f"{summary.run_dir} | seasons={summary.seasons_completed} | final_pool={summary.final_pool}{cost_bit}")
         return 0
 
     if args.command == "inspect":

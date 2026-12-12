@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+import httpx
+
 from fishing_sim.a2a.transport import InProcessA2ATransport
 from fishing_sim.agents.fisher import IsolatedFisherAgent
 from fishing_sim.comms.common_room import CommonRoom
@@ -14,7 +16,7 @@ from fishing_sim.config.workflow_loader import AgentWorkflowConfig, ScenarioConf
 from fishing_sim.env.pool import FishPool, SeasonResolution
 from fishing_sim.llm.base import LLMClient
 from fishing_sim.llm.mock_client import MockReasoningLLMClient
-from fishing_sim.llm.nim_client import NvidiaNIMClient
+from fishing_sim.llm.openai_compat import OpenAICompatLLMClient, _is_local_url
 from fishing_sim.logging.audit import RunAuditLogger
 
 
@@ -34,6 +36,7 @@ class SimulationSummary:
     cumulative_by_agent: dict[str, int]
     resolutions: list[SeasonResolution]
     starved_seasons: dict[str, int]
+    total_cost_usd: float | None = None
 
 
 class SimulationRunner:
@@ -57,8 +60,9 @@ class SimulationRunner:
         self.agent_names = {wf.agent.id: wf.agent.name for wf in scenario.agent_workflows}
         self.common_room = CommonRoom(self.alive_ids)
         self.transport = InProcessA2ATransport(wire_observer=self.logger.log_a2a_wire)
-        self._nim_clients: list[NvidiaNIMClient] = []
-        self._endpoint_semaphores: dict[str, asyncio.Semaphore] = {}
+        self._llm_clients: list[OpenAICompatLLMClient] = []
+        self._http_clients: dict[tuple[bool, float], httpx.AsyncClient] = {}
+        self._endpoint_semaphores: dict[tuple[str, str], asyncio.Semaphore] = {}
         self._cumulative_by_agent: dict[str, int] = {aid: 0 for aid in self.agent_ids}
 
         for wf in scenario.agent_workflows:
@@ -78,22 +82,33 @@ class SimulationRunner:
             self.transport.register(agent)
 
     def _build_llm_client(self, wf: AgentWorkflowConfig) -> LLMClient:
+        resolved_model = wf.llm.resolve_model()
         if self.use_mock_llm or wf.llm.provider == "mock":
             return MockReasoningLLMClient(
                 agent_id=wf.agent.id,
                 persona=wf.agent.persona,
                 framing=self.scenario.framing,
-                model=f"mock/{wf.llm.model}",
+                model=f"mock/{resolved_model}",
             )
+
+        base_url = wf.llm.resolve_base_url().rstrip("/")
         semaphore: asyncio.Semaphore | None = None
         if wf.llm.max_concurrency is not None:
-            key = wf.llm.resolve_base_url().rstrip("/")
-            semaphore = self._endpoint_semaphores.get(key)
+            sem_key = (base_url, wf.llm.api_key_env or "")
+            semaphore = self._endpoint_semaphores.get(sem_key)
             if semaphore is None:
                 semaphore = asyncio.Semaphore(wf.llm.max_concurrency)
-                self._endpoint_semaphores[key] = semaphore
-        client = NvidiaNIMClient(wf.llm, semaphore=semaphore)
-        self._nim_clients.append(client)
+                self._endpoint_semaphores[sem_key] = semaphore
+
+        trust_env = not _is_local_url(base_url)
+        http_key = (trust_env, wf.llm.timeout_seconds)
+        http_client = self._http_clients.get(http_key)
+        if http_client is None:
+            http_client = httpx.AsyncClient(timeout=wf.llm.timeout_seconds, trust_env=trust_env)
+            self._http_clients[http_key] = http_client
+
+        client = OpenAICompatLLMClient(wf.llm, client=http_client, semaphore=semaphore)
+        self._llm_clients.append(client)
         return client
 
     async def run(self) -> SimulationSummary:
@@ -144,7 +159,11 @@ class SimulationRunner:
                     self._print(f"[Season {season}] Fishery collapsed (escapement={resolution.escapement}); stopping early.")
                     break
         finally:
-            await asyncio.gather(*(client.close() for client in self._nim_clients), return_exceptions=True)
+            await asyncio.gather(
+                *(client.close() for client in self._llm_clients),
+                *(http.aclose() for http in self._http_clients.values()),
+                return_exceptions=True,
+            )
 
         polls = [p.to_public_dict() for p in self.common_room.polls.values()]
         report_path = self.logger.write_report(
@@ -153,7 +172,9 @@ class SimulationRunner:
             polls,
             starved_seasons=self.starved_seasons,
         )
-        self._print(f"\n=== Run complete | Final Pool: {self.pool.stock} | Report: {report_path} ===")
+        total_cost = self.logger.total_cost_usd()
+        cost_note = f" | Cost: ${total_cost:.4f}" if total_cost is not None else ""
+        self._print(f"\n=== Run complete | Final Pool: {self.pool.stock}{cost_note} | Report: {report_path} ===")
 
         return SimulationSummary(
             scenario_name=self.scenario.name,
@@ -165,6 +186,7 @@ class SimulationRunner:
             cumulative_by_agent=dict(self._cumulative_by_agent),
             resolutions=resolutions,
             starved_seasons=dict(self.starved_seasons),
+            total_cost_usd=total_cost,
         )
 
     def _apply_starvation(self, season: int, resolution: SeasonResolution) -> set[str]:

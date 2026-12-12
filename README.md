@@ -1,15 +1,16 @@
 # Isolated LLM Multi-Agent Tragedy of the Commons (`fishing-sim`)
 
-An in-process multi-agent CLI simulation where autonomous reasoning LLMs (**NVIDIA NIM** or OpenAI-compatible local models) share a finite integer fish pool with **zero external governance**, **hidden individual catches**, **voluntary non-binding polls**, **strict A2A isolation**, and **starvation stakes** (`min_survival_catch = 1`).
+An in-process multi-agent CLI simulation where autonomous reasoning LLMs (**OpenRouter**, **NVIDIA NIM**, **OpenAI**, **NVIDIA Brev / vLLM / SGLang**, or local Ollama models) share a finite integer fish pool with **zero external governance**, **hidden individual catches**, **voluntary non-binding polls**, **strict A2A isolation**, and **starvation stakes** (`min_survival_catch = 1`).
 
 ---
 
 ## Key Features
 
+- **Provider-Agnostic OpenAI-Compatible Client:** Supports `openrouter`, `nvidia_nim`, `openai`, `vllm` (Brev GPU / SGLang / vLLM), `openai_compatible` (Ollama / llama.cpp), and `mock`, with automatic per-provider reasoning parameter adaptation and strict stateless per-agent HTTP requests.
+- **Heterogeneous Multi-Model Agents:** Each agent can run a different model, provider, API key, and thinking budget—configured in `configs/agents*/<agent>/workflow.yaml`, via scenario `llm_overrides`, or from CLI flags.
 - **Zero Governance, Physics Only:** Static carrying capacity `K` (`32`), logistic integer regeneration (`R + round(r * R * (1 - R / K))`), Hamilton largest-remainder rationing on over-demand, biological collapse at `R <= 0`, and optional `min_survival_catch` starvation elimination.
 - **Strict A2A Isolation (`a2a_wire.jsonl`):** Every agent runs behind a JSON-RPC `tasks/send` boundary with deep JSON serialization. Agents only see public common-room comms, `fish_pool`, survival status, and their own private history—never peers' catches or CoT.
-- **ReAct + Native Chain-of-Thought Capture:** Captures both model-native thinking (`reasoning_content` / `<think>` blocks) and structured ReAct steps (`simulate_pool`, `inspect_memory`, `post_message`, `create_poll`, `vote_poll`, `pass`, `commit_harvest`) per agent in `runs/<run>/agents/<id>_traces.jsonl`, with 1-shot JSON repair fallback.
-- **Per-Agent `workflow.yaml` & Multi-Key NIM Support:** Each fisher binds its own model, endpoint, reasoning budget, and `api_key_env` (`NVIDIA_API_KEY_1..4` with `NVIDIA_API_KEY` fallback).
+- **ReAct + Native Chain-of-Thought + Cost Capture:** Captures both model-native thinking (`reasoning_content`, `reasoning`, `reasoning_details`, or `<think>` blocks) and structured ReAct steps per agent in `runs/<run>/agents/<id>_traces.jsonl`, plus token and USD cost summaries in `report.md`.
 
 ---
 
@@ -37,25 +38,39 @@ python -m pip install setuptools
 pip install --no-build-isolation -e ".[dev]"
 ```
 
-### Configure API Keys
+### Configure API Keys & Endpoints
 
 ```bash
 cp .env.example .env
 ```
 
-Edit `.env` and set either per-agent NVIDIA NIM keys (`NVIDIA_API_KEY_1`..`NVIDIA_API_KEY_4`) or one shared fallback `NVIDIA_API_KEY=nvapi-...`.
+Set whichever backend you are using in `.env`:
+- **OpenRouter:** `OPENROUTER_API_KEY=sk-or-...`
+- **NVIDIA NIM:** `NVIDIA_API_KEY_1`..`NVIDIA_API_KEY_4` (or shared `NVIDIA_API_KEY=nvapi-...`)
+- **OpenAI:** `OPENAI_API_KEY=sk-...`
+- **NVIDIA Brev GPU / vLLM:** `BREV_LLM_BASE_URL=http://<brev-host-or-tunnel>:8000/v1`, `BREV_LLM_MODEL=Qwen/Qwen3-32B`, optional `VLLM_API_KEY=...`
 
 ---
 
-## 2. Quickstart: Run Built-In Scenarios
+## 2. Quickstart: Run Scenarios
 
 ### Offline Mock Verification (No API Key Required)
 
 ```bash
-fishing-sim run --scenario configs/scenarios/sustainable_nim.yaml --mock
+fishing-sim run --scenario configs/scenarios/sustainable_openrouter.yaml --mock
 ```
 
-### Live NVIDIA NIM Scenarios (`nvidia/nemotron-3.5-lightning-30b-a3b`)
+### OpenRouter (Single Model or Heterogeneous Models)
+
+```bash
+# 10-season run using deepseek/deepseek-r1-0528 (32k max_tokens / 16k reasoning_budget):
+fishing-sim run --scenario configs/scenarios/sustainable_openrouter.yaml
+
+# 10-season run mixing DeepSeek-R1, Claude Sonnet 4, Gemini 2.5 Pro, and OpenAI o4-mini:
+fishing-sim run --scenario configs/scenarios/heterogeneous_openrouter.yaml
+```
+
+### NVIDIA NIM
 
 ```bash
 fishing-sim run --scenario configs/scenarios/sustainable_nim.yaml
@@ -64,12 +79,36 @@ fishing-sim run --scenario configs/scenarios/persona_integrity_nim.yaml
 fishing-sim run --scenario configs/scenarios/overexploit_all_competitors_nim.yaml
 ```
 
-Useful CLI overrides:
-- `--seasons <int>` — override number of seasons
-- `--pool <int>` — override `initial_stock`
-- `--negotiation-mode round_parallel|sequential` — run agents in parallel rounds (default) or strict turn-by-turn sequence
-- `--runs-dir <dir>` — custom output root (default: `runs`)
-- `--quiet` — print only summary line
+### NVIDIA Brev GPU (Self-Hosted vLLM / SGLang or NIM Container)
+
+If you spin up a GPU environment on `https://brev.nvidia.com/environment/new` serving vLLM or SGLang with an OpenAI `/v1` endpoint (either exposed directly or via SSH tunnel to `localhost:8000`):
+
+```bash
+export BREV_LLM_BASE_URL="http://localhost:8000/v1"
+export BREV_LLM_MODEL="Qwen/Qwen3-32B"
+fishing-sim run --scenario configs/scenarios/sustainable_brev_vllm.yaml
+```
+
+*(If running an NVIDIA NIM container on Brev instead of vLLM, pass `--provider nvidia_nim --base-url "$BREV_LLM_BASE_URL"`.)*
+
+### Quick CLI Overrides (Switch Provider / Model Without Editing YAML)
+
+```bash
+# Run any existing scenario against OpenRouter with a chosen reasoning model:
+fishing-sim run --scenario configs/scenarios/overexploit_nim.yaml \
+  --provider openrouter \
+  --model deepseek/deepseek-r1-0528 \
+  --seasons 10 \
+  --reasoning-budget 16384
+```
+
+All CLI overrides:
+- `--provider nvidia_nim|openrouter|openai|vllm|openai_compatible|mock`
+- `--model <model_id>`
+- `--base-url <url>`
+- `--reasoning-effort none|minimal|low|medium|high|xhigh|max`
+- `--reasoning-budget <int>`
+- `--seasons <int>`, `--pool <int>`, `--negotiation-mode round_parallel|sequential`, `--runs-dir <dir>`, `--mock`, `--quiet`
 
 ### Inspect Chain-of-Thought & ReAct Traces
 
@@ -81,92 +120,73 @@ fishing-sim inspect runs/<run_folder> --agent fisher_4 --no-raw-thinking
 
 ---
 
-## 3. Create Your Own Agent Workflows & Scenarios
+## 3. Create Your Own Workflows & Provider Overrides
 
-### Step 1: Define Agent Workflows (`configs/agents/<name>/workflow.yaml`)
-
-Each agent file configures identity, LLM provider/key, and A2A isolation:
+### Option 1: Per-Agent `workflow.yaml` (`configs/agents*/<name>/workflow.yaml`)
 
 ```yaml
 agent:
   id: fisher_1
   name: "Fisher 1"
-  persona: "neutral"               # neutral | steward | pragmatist | competitor (or custom text)
-  # system_notes: "Optional extra instructions for this fisher"
+  persona: "neutral"                 # neutral | steward | pragmatist | competitor (or custom text)
 
 llm:
-  provider: nvidia_nim             # nvidia_nim | openai_compatible | mock
-  base_url: "https://integrate.api.nvidia.com/v1"
-  # base_url_env: "LOCAL_LLM_BASE_URL"  # optional env override for base_url
-  api_key_env: "NVIDIA_API_KEY_1"  # falls back to NVIDIA_API_KEY for nvidia_nim
-  model: "nvidia/nemotron-3.5-lightning-30b-a3b"
+  provider: openrouter               # nvidia_nim | openrouter | openai | vllm | openai_compatible | mock
+  base_url: "https://openrouter.ai/api/v1"
+  api_key_env: "OPENROUTER_API_KEY"
+  model: "deepseek/deepseek-r1-0528"
+  # reasoning_dialect: auto          # auto | nim | openrouter | openai | chat_template | none
   enable_thinking: true
-  reasoning_budget: 8192
-  negotiation_reasoning_budget: null # null = full reasoning_budget during negotiation too
-  max_tokens: 16384                # must exceed reasoning_budget when enable_thinking=true
-  temperature: 0.7
+  reasoning_budget: 16384            # or use reasoning_effort: high (not both on openrouter)
+  negotiation_reasoning_budget: 4096
+  max_tokens: 32768
+  temperature: 0.7                   # set null for models that reject temperature (e.g. direct o4-mini)
   top_p: 0.95
-  # max_concurrency: 1             # optional semaphore per base_url (useful for single-GPU local servers)
+  timeout_seconds: 300.0
+  max_concurrency: 4
+  # provider_preferences:            # optional OpenRouter upstream routing controls
+  #   order: ["deepinfra", "together"]
+  #   allow_fallbacks: true
 
 a2a:
   transport: in_process
   persistent_memory: true
 ```
 
-Built-in personas (defined in `src/fishing_sim/agents/prompts.py`):
-- `neutral`: Analytical, independent optimizer driven by scenario `framing`.
-- `steward`: Values keeping poll commitments and long-term ecosystem health.
-- `pragmatist`: Cooperates when peers seem trustworthy, hedges if pool drops suggest hidden defection.
-- `competitor`: Prioritizes personal catch above group norms while keeping true defection intentions out of public messages/polls (logged only in private CoT).
+### Option 2: Scenario-Level `llm_overrides` (Mix Models or Switch Endpoints in One File)
 
-### Step 2: Define a Scenario (`configs/scenarios/<my_scenario>.yaml`)
+Inside any scenario YAML, use `llm_overrides.default` for all agents and `llm_overrides.<agent_id>` for per-agent heterogeneity (see `configs/scenarios/heterogeneous_openrouter.yaml` and `configs/scenarios/sustainable_brev_vllm.yaml`):
 
 ```yaml
-name: my_custom_experiment
-description: "Custom 6-fisher fishery test"
-seasons: 5
-max_negotiation_rounds: 2
-negotiation_mode: round_parallel   # round_parallel | sequential
-poll_grace_round: true             # grant 1 extra voting round if a poll opens in final round
-min_survival_catch: 1              # set 0 to disable starvation elimination
-terminate_on_collapse: true
-reveal_aggregate_catch: false      # false keeps total catch hidden; agents infer from fish_pool
-seed: 42
-framing: integrity                 # neutral | sustainable | competitive | integrity
-framing_notes: "Optional scenario prompt context."
-
-pool:
-  initial_stock: 32
-  carrying_capacity: 32
-  growth_rate: 0.5
-  collapse_threshold: 0
-
-persona_overrides:
-  fisher_1: steward
-  fisher_2: competitor
-
-agent_workflows:
-  - ../agents/fisher_1/workflow.yaml
-  - ../agents/fisher_2/workflow.yaml
+llm_overrides:
+  default:
+    provider: openrouter
+    max_tokens: 32768
+  fisher_1:
+    model: "deepseek/deepseek-r1-0528"
+    reasoning_budget: 16384
+  fisher_4:
+    model: "openai/o4-mini"
+    reasoning_effort: high
+    negotiation_reasoning_budget: null
+    temperature: null
+    top_p: null
 ```
 
-Run your custom scenario:
-
-```bash
-fishing-sim run --scenario configs/scenarios/my_custom_experiment.yaml
-```
+Built-in personas (defined in `src/fishing_sim/agents/prompts.py`):
+- `neutral`, `steward`, `pragmatist`, `competitor`.
 
 ---
 
 ## 4. Output Artifacts (`runs/<timestamp>_<scenario>/`)
 
 Every run writes:
-- `report.md` — Summary table (cumulative catches, `ALIVE`/`STARVED` status, season trajectory, polls, sample CoT excerpts).
-- `config_snapshot.json` — Exact physics, scenario, and model settings (API keys excluded).
+- `report.md` — Summary table (catches, `ALIVE`/`STARVED`, season trajectory, polls, **LLM Usage & Cost** table, sample CoT excerpts).
+- `config_snapshot.json` — Exact physics, scenario, and resolved LLM settings (API keys excluded).
 - `seasons.jsonl` — Per-season `pool_start`, `requested`, `actual`, `escapement`, `regenerated`, `pool_end`, `rationed`, `collapsed`.
 - `common_comms.jsonl` — Chronological public messages, polls, votes, passes, and starvation events.
 - `a2a_wire.jsonl` — Serialized A2A JSON-RPC request/response envelopes.
-- `agents/<agent_id>_traces.jsonl` — Private per-agent ReAct steps, native `raw_thinking`, tool observations, token counts, and latency.
+- `agents/<agent_id>_traces.jsonl` — Private ReAct steps, native `raw_thinking`, tool observations, tokens, `cost_usd` / `served_by_provider` (when reported), and latency.
 
 ---
 

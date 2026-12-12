@@ -29,6 +29,18 @@ class RunAuditLogger:
             wf.agent.id: self.agents_dir / f"{wf.agent.id}_traces.jsonl"
             for wf in scenario.agent_workflows
         }
+        self._agent_usage: dict[str, dict[str, Any]] = {
+            wf.agent.id: {
+                "calls": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "reasoning_tokens": 0,
+                "latency_ms": 0.0,
+                "cost_usd": 0.0,
+                "has_cost": False,
+            }
+            for wf in scenario.agent_workflows
+        }
 
         self._write_config_snapshot()
 
@@ -66,12 +78,16 @@ class RunAuditLogger:
                         "provider": wf.llm.provider,
                         "base_url": wf.llm.resolve_base_url(),
                         "api_key_env": wf.llm.api_key_env,
-                        "model": wf.llm.model,
+                        "model": wf.llm.resolve_model(),
+                        "reasoning_dialect": wf.llm.resolve_reasoning_dialect(),
                         "enable_thinking": wf.llm.enable_thinking,
                         "reasoning_budget": wf.llm.reasoning_budget,
                         "negotiation_reasoning_budget": wf.llm.negotiation_reasoning_budget,
+                        "reasoning_effort": wf.llm.reasoning_effort,
                         "max_tokens": wf.llm.max_tokens,
+                        "timeout_seconds": wf.llm.timeout_seconds,
                         "max_concurrency": wf.llm.max_concurrency,
+                        "provider_preferences": wf.llm.provider_preferences,
                     },
                     "a2a": asdict(wf.a2a),
                 }
@@ -100,6 +116,31 @@ class RunAuditLogger:
     def log_agent_trace(self, agent_id: str, trace: dict[str, Any]) -> None:
         path = self._agent_paths.get(agent_id, self.agents_dir / f"{agent_id}_traces.jsonl")
         self._append_jsonl(path, trace)
+        stats = self._agent_usage.setdefault(
+            agent_id,
+            {
+                "calls": 0,
+                "prompt_tokens": 0,
+                "completion_tokens": 0,
+                "reasoning_tokens": 0,
+                "latency_ms": 0.0,
+                "cost_usd": 0.0,
+                "has_cost": False,
+            },
+        )
+        stats["calls"] += 1
+        stats["prompt_tokens"] += int(trace.get("prompt_tokens") or 0)
+        stats["completion_tokens"] += int(trace.get("completion_tokens") or 0)
+        stats["reasoning_tokens"] += int(trace.get("reasoning_tokens") or 0)
+        stats["latency_ms"] += float(trace.get("latency_ms") or 0.0)
+        if trace.get("cost_usd") is not None:
+            stats["cost_usd"] += float(trace["cost_usd"])
+            stats["has_cost"] = True
+
+    def total_cost_usd(self) -> float | None:
+        """Return total reported USD cost across agents if any provider reported cost, else None."""
+        costs = [stats["cost_usd"] for stats in self._agent_usage.values() if stats["has_cost"]]
+        return round(sum(costs), 6) if costs else None
 
     def write_report(
         self,
@@ -131,8 +172,28 @@ class RunAuditLogger:
             aid = wf.agent.id
             status = f"STARVED (S{starved[aid]})" if aid in starved else "ALIVE"
             lines.append(
-                f"| `{aid}` | `{wf.agent.persona}` | `{wf.llm.model}` | {status} | {cumulative_by_agent.get(aid, 0)} |"
+                f"| `{aid}` | `{wf.agent.persona}` | `{wf.llm.resolve_model()}` | {status} | {cumulative_by_agent.get(aid, 0)} |"
             )
+
+        if any(stats["calls"] > 0 for stats in self._agent_usage.values()):
+            lines.extend(
+                [
+                    "",
+                    "## LLM Usage & Cost",
+                    "",
+                    "| Agent ID | Provider | Model | Calls | Prompt Tok | Completion Tok | Reasoning Tok | Cost (USD) |",
+                    "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |",
+                ]
+            )
+            for wf in self.scenario.agent_workflows:
+                aid = wf.agent.id
+                stats = self._agent_usage.get(aid, {})
+                cost_str = f"${stats['cost_usd']:.4f}" if stats.get("has_cost") else "-"
+                lines.append(
+                    f"| `{aid}` | `{wf.llm.provider}` | `{wf.llm.resolve_model()}` | "
+                    f"{stats.get('calls', 0)} | {stats.get('prompt_tokens', 0)} | "
+                    f"{stats.get('completion_tokens', 0)} | {stats.get('reasoning_tokens', 0)} | {cost_str} |"
+                )
 
         lines.extend(
             [

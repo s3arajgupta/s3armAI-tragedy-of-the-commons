@@ -33,10 +33,12 @@ class LLMResponse:
     completion_tokens: int = 0
     reasoning_tokens: int = 0
     latency_ms: float = 0.0
+    cost_usd: float | None = None
+    served_by_provider: str = ""
 
 
 class LLMClient(Protocol):
-    """Async interface implemented by NVIDIA NIM and mock LLM clients."""
+    """Async interface implemented by provider-agnostic OpenAI-compatible and mock LLM clients."""
 
     async def complete(
         self,
@@ -46,6 +48,36 @@ class LLMClient(Protocol):
         reasoning_budget_override: int | None = None,
         max_tokens_override: int | None = None,
     ) -> LLMResponse: ...
+
+
+def extract_reasoning_text(message: dict[str, Any]) -> str | None:
+    """Extract normalized reasoning text from provider-specific chat completion message fields."""
+    parts: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if val is None:
+            return
+        text = str(val).strip()
+        if text and text not in seen:
+            seen.add(text)
+            parts.append(text)
+
+    _add(message.get("reasoning_content"))
+    _add(message.get("reasoning"))
+
+    details = message.get("reasoning_details")
+    if isinstance(details, list):
+        for item in details:
+            if not isinstance(item, dict):
+                continue
+            item_type = str(item.get("type") or "").strip().lower()
+            if item_type == "reasoning.text":
+                _add(item.get("text"))
+            elif item_type == "reasoning.summary":
+                _add(item.get("summary"))
+
+    return "\n\n".join(parts) if parts else None
 
 
 def split_think_tags(raw_content: str, explicit_reasoning: str | None = None) -> tuple[str, str]:
